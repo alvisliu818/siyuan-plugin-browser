@@ -5,6 +5,8 @@ import { pickFavicon } from "../utils/favicon";
 import { parseEdgeInstallNavigation } from "../extensions/edgeStore";
 import { showWebViewContextMenu } from "./contextMenu";
 import { persistExtLs } from "./ext-popup";
+import { remoteSession } from "../utils/electron";
+import { BROWSER_PARTITION } from "../constants";
 import type { IContextMenuParams } from "../types";
 
 /**
@@ -697,30 +699,41 @@ export class WebviewController {
     private faviconEverSet = false;
 
     /**
-     * 在 webview 上下文中 fetch favicon 并转为 data URL。
-     * 思源主窗口 CSP 禁止加载外部图片，data URL 不受此限制。
+     * 兜底 favicon → data URL。
+     *
+     * ★ 必须由宿主侧发起请求：此前实现为 webview.executeJavaScript（页内
+     *   fetch + FileReader 异步 IIFE 返回 data URL），在知乎（Electron 44 /
+     *   Chromium 152）上会让**整个应用进程**在页面加载后 1~2s 静默崩溃
+     *   （无 WER、无 JS 退出记录，crashpad "not connected"）。对照实验：
+     *   同一脚本换成页内返回假 data URL（立即或延迟 900ms）均存活，仅真实
+     *   页内 fetch 崩溃 —— 页内异步网络请求经 webview executeJavaScript
+     *   结果是不可用的危险路径。宿主 session.fetch 走浏览器进程网络栈，
+     *   不经过 guest 页面，稳定且仍带分区 UA/代理语义。
      */
     private async loadFaviconAsDataUrl(url: string): Promise<string> {
         if (!url) return "";
-        const script = `(async function(){
-            try {
-                var resp = await fetch(${JSON.stringify(url)}, {credentials: "omit"});
-                if (!resp.ok) return "";
-                var blob = await resp.blob();
-                return await new Promise(function(resolve){
-                    var reader = new FileReader();
-                    reader.onload = function(){ resolve(reader.result); };
-                    reader.onerror = function(){ resolve(""); };
-                    reader.readAsDataURL(blob);
-                });
-            } catch (e) { return ""; }
-        })()`;
         try {
-            const result = await this.webview.executeJavaScript(script);
-            if (result) {
-                this.faviconEverSet = true;
+            let ses: any = null;
+            try {
+                const wc = await (this.webview as any)?.getWebContents?.();
+                ses = wc?.session || null;
+            } catch {}
+            if (!ses?.fetch) ses = remoteSession(BROWSER_PARTITION);
+            if (!ses?.fetch) return "";
+            const resp = await Promise.race([
+                ses.fetch(url, { credentials: "omit" }),
+                new Promise<null>((resolve) => setTimeout(() => resolve(null), 6000)),
+            ]);
+            if (!resp || !resp.ok) return "";
+            const buf = new Uint8Array(await resp.arrayBuffer());
+            if (!buf.length || buf.length > 512 * 1024) return "";
+            let binary = "";
+            const CHUNK = 0x8000;
+            for (let i = 0; i < buf.length; i += CHUNK) {
+                binary += String.fromCharCode.apply(null, Array.from(buf.subarray(i, i + CHUNK)) as any);
             }
-            return result || "";
+            const mime = String(resp.headers?.get?.("content-type") || "image/x-icon").split(";")[0].trim() || "image/x-icon";
+            return "data:" + mime + ";base64," + btoa(binary);
         } catch {
             return "";
         }

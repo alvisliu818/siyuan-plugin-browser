@@ -53,6 +53,13 @@ export class UserscriptInjector {
     private regs = new Map<string, Map<string, any>>();
     /** electronId → 上次对账到的注册表版本号（SW 垫片自增，见 extensionHost 垫片 v17） */
     private versions = new Map<string, number>();
+    /** 自动修复提醒回调（宿主侧 showMessage）；已提醒过的脚本去重 */
+    private onFix: ((count: number) => void) | null = null;
+    private notifiedFixIds = new Set<string>();
+
+    setOnFix(fn: (count: number) => void): void {
+        this.onFix = fn;
+    }
 
     /** 注册脚本总数（诊断用） */
     stats(): Record<string, number> {
@@ -117,6 +124,21 @@ export class UserscriptInjector {
         this.regs.set(electronId, incoming);
         this.versions.set(electronId, swVer);
         console.log(`[browser-plugin] userScripts registry reconciled (${electronId.slice(0, 8)}): ${Object.keys(regData.reg).length} scripts @ v${swVer}`);
+        // 自动修复提醒：SW 垫片 register 时把非法 @match 改掉并记录 id，
+        // 这里读回来，本次会话内每个脚本只提醒一次（去重），避免刷新页签刷屏。
+        if (this.onFix) {
+            try {
+                const fixExpr = "JSON.stringify(self.__syUsFixLog || [])";
+                const fixRes = await evalInSwBridge({ electronId } as any, fixExpr);
+                const ids: string[] = fixRes && !fixRes.err ? JSON.parse(String(fixRes.value || "[]")) : [];
+                let fresh = 0;
+                for (const id of ids) {
+                    const key = electronId + ":" + id;
+                    if (!this.notifiedFixIds.has(key)) { this.notifiedFixIds.add(key); fresh++; }
+                }
+                if (fresh > 0) this.onFix(fresh);
+            } catch { /* 提醒失败不影响注入 */ }
+        }
     }
 
     /**

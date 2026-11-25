@@ -5,6 +5,7 @@ import { EDGE_ADDONS_HOME, downloadEdgeCrxWithFallback, fetchEdgeAddonMeta, pars
 import { disposeCsRuntime, ensureCsRuntime, initCsRuntime, seedExtensionKernelSettings } from "./cs-runtime";
 import { remoteSession } from "../utils/electron";
 import { UserscriptInjector } from "./userscriptInjector";
+import { loadRuntimeJson, saveRuntimeJson } from "../storage/runtimeStore";
 
 /**
  * Chrome 扩展支持（模拟扩展宿主）。
@@ -172,8 +173,22 @@ export class ExtensionHost {
 
     async load(): Promise<void> {
         try {
-            const data = await this.plugin.loadData(EXTENSIONS_KEY);
-            this.extensions = data ? (typeof data === "string" ? JSON.parse(data) : data) : [];
+            // 优先运行态路径（非 petal，不触发内核 reloadPlugin 广播 → 不自我重载）
+            let text = await loadRuntimeJson("extensions");
+            if (!text) {
+                // 迁移旧插件 storage 的 extensions.json
+                const old = await this.plugin.loadData(EXTENSIONS_KEY);
+                if (old) {
+                    text = typeof old === "string" ? old : JSON.stringify(old);
+                    try {
+                        await saveRuntimeJson("extensions", text);
+                        console.log("[browser-plugin] extensions manifest migrated to runtime path (non-petal)");
+                    } catch (e) {
+                        console.warn("[browser-plugin] extensions migrate write failed:", e);
+                    }
+                }
+            }
+            this.extensions = text ? JSON.parse(text) : [];
         } catch {
             this.extensions = [];
         }
@@ -234,11 +249,26 @@ export class ExtensionHost {
         let changedShimCount = 0;
         // shimBody/SHIM_MARK 提到循环外：catch 重试块也要用（原来定义在 try 内，
         // 重试块 TS2304 + 运行时 ReferenceError——文件锁场景重试永远失败）。
+        // 自动修复油猴脚本非法 @match 开关（2026-11-25）：宿主设置注入垫片，
+        // SW 侧 userScripts.register 时把 *://**/* 等非法模式改成合法写法，
+        // 避免新版 Chromium 的扩展事件 ID 校验杀渲染进程（bad Mojo message）。
+        const autoFixScriptMatch = (() => {
+            try { return this.plugin?.settingsStore?.get?.().autoFixScriptMatch !== false; } catch { return true; }
+        })();
         // shimBody 是静态模板，不依赖循环变量。
         const shimBody = `
 ;(function () {
     try {
         if (typeof chrome === "undefined") return;
+        // === 非法 @match 自动修复（2026-11-25）===
+        // 新版 Chromium 对含 *://**/* 这类非法通配的油猴脚本注册会触发
+        // "unauthorized extension ID" 的 bad Mojo message，直接杀 renderer → 思源闪退。
+        // 在 register 入口把非法模式改成合法写法；修复记录写 __syUsFixLog 供宿主提醒。
+        var __syAutoFixMatch = ${autoFixScriptMatch ? "true" : "false"};
+        var __syFixMatch = function (m) {
+            return typeof m === "string" ? m.replace(/\\*:\\/\\/\\*\\*/g, "*://*") : m;
+        };
+        var __syUsFixLog = self.__syUsFixLog = self.__syUsFixLog || [];
         // 0) onMessage handlers 收集数组：无条件最顶部创建 —— background 顶层的
         //    addListener 稍后 push 进同一数组；宿主 routeSendMessage 据此判断
         //    "handler 已注册（非空）" 还是 "仍在启动期（空 → 重试）"。
@@ -249,8 +279,20 @@ export class ExtensionHost {
         //     SW 回收会换 boot id → VM 判页签注入过期 → 弹「restarted / Reload tab」
         //     横幅且列表脚本划红线（即使脚本实际在跑）。alarm 持久化、跨 SW 重启自
         //     维持;onAlarm 空监听 + getPlatformInfo 产生事件重置 idle。
+        // ★ 2026-11-25 根治 bad Mojo：本垫片是静态模板，注入到全部扩展的 SW。
+        //   SiYuan Clip / AdGuard 的 manifest 没有 alarms 权限，但 chrome.alarms
+        //   对象在 Electron 里依然存在（"有对象无授权"）——直接调
+        //   alarms.create / onAlarm.addListener 会触发 Chromium EventRouter 的
+        //   "Tried to manipulate an event listener for an unauthorized extension ID"
+        //   native IPC 校验，直接杀 renderer（reason 123，try/catch 拦不住）。
+        //   必须先看当前扩展自己的 manifest.permissions 是否含 alarms 再调用。
         try {
-            if (chrome.alarms && !self.__syKeepAliveAlarm) {
+            var __syHasAlarms = false;
+            try {
+                var __syPerms = (chrome.runtime && chrome.runtime.getManifest && chrome.runtime.getManifest().permissions) || [];
+                __syHasAlarms = __syPerms.indexOf("alarms") >= 0;
+            } catch (ePerm) {}
+            if (__syHasAlarms && chrome.alarms && !self.__syKeepAliveAlarm) {
                 self.__syKeepAliveAlarm = 1;
                 chrome.alarms.create("syKeepAlive", { periodInMinutes: 0.4 });
                 chrome.alarms.onAlarm.addListener(function () {
@@ -1211,7 +1253,23 @@ export class ExtensionHost {
                             for (var i = 0; i < scripts.length; i++) {
                                 var s = scripts[i];
                                 if (!s || !s.id) continue;
-                                reg[s.id] = usClone(s);
+                                s = usClone(s);
+                                if (__syAutoFixMatch) {
+                                    var fixed = false;
+                                    if (Array.isArray(s.matches)) {
+                                        var nm = s.matches.map(function (m) { var n = __syFixMatch(m); if (n !== m) fixed = true; return n; });
+                                        s.matches = nm;
+                                    }
+                                    if (Array.isArray(s.excludeMatches)) {
+                                        var ne = s.excludeMatches.map(function (m) { var n = __syFixMatch(m); if (n !== m) fixed = true; return n; });
+                                        s.excludeMatches = ne;
+                                    }
+                                    if (fixed && __syUsFixLog.indexOf(s.id) < 0) {
+                                        __syUsFixLog.push(s.id);
+                                        try { self.__syUsFixLog = __syUsFixLog; } catch (eF) {}
+                                    }
+                                }
+                                reg[s.id] = s;
                             }
                             usCommit(reg, loaded.ver + 1);
                             if (typeof cb === "function") { try { cb(); } catch (e3) {} }
@@ -1582,6 +1640,39 @@ export class ExtensionHost {
                 const origPath = path.join(ext.path, "manifest.orig.json");
                 const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
                 const groups = manifest.content_scripts || [];
+                // ★★★ 2026-11-25 知乎闪退真正根治：userScripts 类扩展（Violentmonkey /
+                //   Tampermonkey）必须让 Chromium 的 ScriptInjectionTracker 记录
+                //   "该扩展在此渲染进程注入过脚本"。否则页面里以该扩展 ID 调
+                //   chrome.*.onXxx.addListener 时，EventRouter 的 ProcessMap 校验失败 →
+                //   bad Mojo message "unauthorized extension ID" → Chromium 直接杀渲染
+                //   进程（reason 123）→ 内核/UI 连锁退出，且不留任何 JS 层痕迹。
+                //   做法：给这类扩展配一个【空 marker】content_scripts（<all_urls>），
+                //   Chromium 每页注入一行注释即完成授权登记；marker 无任何逻辑，
+                //   不产生原生副本与自建世界竞争（这正是 clean 掉 CS 的原意，二者不冲突）。
+                const perms: string[] = Array.isArray(manifest.permissions) ? manifest.permissions : [];
+                if (perms.includes("userScripts")) {
+                    // 注意：Chromium 保留 "_" 前缀文件名（用 __ 开头会让整个扩展加载失败：
+                    // "Filenames starting with _ are reserved"）。因此用中性前缀。
+                    const markerRel = "sy-noop-marker.js";
+                    const markerAbs = path.join(ext.path, markerRel);
+                    const MARKER = "/* siyuan-plugin-browser: noop injection marker. Authorizes this extension's event listeners in the renderer (Chromium ScriptInjectionTracker). Do not delete. */\n";
+                    let needMarker = true;
+                    try { needMarker = fs.readFileSync(markerAbs, "utf8") !== MARKER; } catch {}
+                    if (needMarker) { try { fs.writeFileSync(markerAbs, MARKER, "utf8"); } catch {} }
+                    const desired = JSON.stringify([{
+                        matches: ["<all_urls>"], js: [markerRel],
+                        run_at: "document_start", all_frames: true,
+                    }]);
+                    if (JSON.stringify(groups) !== desired) {
+                        if (!fs.existsSync(origPath)) {
+                            fs.writeFileSync(origPath, JSON.stringify(manifest, null, 2), "utf8");
+                        }
+                        manifest.content_scripts = JSON.parse(desired);
+                        fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), "utf8");
+                        changed = true;
+                    }
+                    continue;
+                }
                 if (groups.length === 0) continue;
                 // 原始 manifest 只在首次清空时备份（此后 manifest 已无 CS，避免
                 // 用清空版覆盖备份）
@@ -1686,7 +1777,7 @@ export class ExtensionHost {
                 changed = true;
             }
         }
-        if (changed) void this.plugin.saveData(EXTENSIONS_KEY, JSON.stringify(this.extensions));
+        if (changed) void this.persist();
     }
 
     /**
@@ -1725,7 +1816,14 @@ export class ExtensionHost {
                 if (!info) {
                     info = await ses.loadExtension(ext.path, { allowFileAccess: true });
                 }
-                if (ext.native !== true || ext.electronId !== info.id) changed = true;
+                // ★ 2026-11-25 自激循环根治：electronId 是会话级易变字段（Extension
+                //   session 重建/插件 reload 都会重新分配），把它计入 changed 会导致
+                //   每次 reload → persist extensions.json → 云同步检测变化 → 再次 reload
+                //   → ... 实测 10min 内 462 次 reload，最终内核 native 崩溃。
+                //   electronId 仅内存同步，不触发磁盘写入。只有 native 能力/nativeError
+                //   这类真正的持久化语义变化才 persist。
+                if (ext.native !== true) changed = true;
+                if (ext.nativeError) changed = true;
                 ext.native = true;
                 ext.electronId = info.id;
                 ext.nativeError = undefined;
@@ -1739,7 +1837,12 @@ export class ExtensionHost {
     }
 
     private async persist(): Promise<void> {
-        await this.plugin.saveData(EXTENSIONS_KEY, JSON.stringify(this.extensions));
+        // 运行态路径：避免写 petal 触发内核 reloadPlugin 广播（自激重载 → 扩展卸载重启 → native 崩溃）
+        try {
+            await saveRuntimeJson("extensions", JSON.stringify(this.extensions));
+        } catch (e) {
+            console.warn("[browser-plugin] persist extensions failed:", e);
+        }
     }
 
     list(): IInstalledExtension[] {
