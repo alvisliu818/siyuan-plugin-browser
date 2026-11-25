@@ -1,6 +1,7 @@
 import type { HistoryEntry } from "../types";
 import { STORAGE_KEYS } from "../constants";
 import { HISTORY_HARD_LIMIT } from "../constants";
+import { loadRuntimeJson, saveRuntimeJson } from "./runtimeStore";
 
 export class HistoryStore {
     private plugin: any;
@@ -8,15 +9,56 @@ export class HistoryStore {
     private limit = 5000;
     private enabled = true;
     private listeners: Array<() => void> = [];
+    /**
+     * 落盘节流（2026-11-25）：history.json 在云同步目录下，每次 record 立即
+     * saveData 会让同步反复检测到变化 → reload plugins → loadExtension 重载
+     * → 内核 native 崩溃。改为内存即时更新 + 磁盘延迟合并写，且 unload 时补写。
+     */
+    private saveTimer: any = null;
+    private dirty = false;
+    private static readonly SAVE_DELAY_MS = 3000;
 
     constructor(plugin: any) {
         this.plugin = plugin;
     }
 
+    /** 节流落盘：合并 SAVE_DELAY_MS 内的多次写入为一次。显式清库等操作走 saveNow。 */
+    private scheduleSave(): void {
+        this.dirty = true;
+        if (this.saveTimer) return;
+        this.saveTimer = setTimeout(() => { void this.flush(); }, HistoryStore.SAVE_DELAY_MS);
+    }
+
+    /** 立即把待写数据落盘（onunload / 显式操作用） */
+    async flush(): Promise<void> {
+        if (this.saveTimer) { clearTimeout(this.saveTimer); this.saveTimer = null; }
+        if (!this.dirty) return;
+        this.dirty = false;
+        try {
+            await saveRuntimeJson("history", JSON.stringify(this.items));
+        } catch (e) {
+            console.warn("[browser-plugin] history flush failed:", e);
+        }
+    }
+
     async load(): Promise<void> {
         try {
-            const data = await this.plugin.loadData(STORAGE_KEYS.history);
-            this.items = data ? (typeof data === "string" ? JSON.parse(data) : data) : [];
+            // 优先读运行态路径（非 petal，不触发内核 reloadPlugin 广播）
+            let text = await loadRuntimeJson("history");
+            if (!text) {
+                // 迁移：从旧插件 storage（storage/petal/<plugin>/history.json）搬一次
+                const old = await this.plugin.loadData(STORAGE_KEYS.history);
+                if (old) {
+                    text = typeof old === "string" ? old : JSON.stringify(old);
+                    try {
+                        await saveRuntimeJson("history", text);
+                        console.log("[browser-plugin] history migrated to runtime path (non-petal)");
+                    } catch (e) {
+                        console.warn("[browser-plugin] history migrate write failed:", e);
+                    }
+                }
+            }
+            this.items = text ? JSON.parse(text) : [];
         } catch {
             this.items = [];
         }
@@ -25,7 +67,10 @@ export class HistoryStore {
     }
 
     async save(): Promise<void> {
-        await this.plugin.saveData(STORAGE_KEYS.history, JSON.stringify(this.items));
+        // 显式保存先撤销待执行的节流写，避免随后又写一次
+        if (this.saveTimer) { clearTimeout(this.saveTimer); this.saveTimer = null; }
+        this.dirty = false;
+        await saveRuntimeJson("history", JSON.stringify(this.items));
         this.notify();
     }
 
@@ -57,7 +102,9 @@ export class HistoryStore {
         if (this.items.length > this.limit) {
             this.items = this.items.slice(0, this.limit);
         }
-        await this.save();
+        // 节流落盘（内存已更新，Dock 立即刷新）；避免同步风暴下的 reload 死循环
+        this.scheduleSave();
+        this.notify();
     }
 
     async remove(url: string): Promise<void> {

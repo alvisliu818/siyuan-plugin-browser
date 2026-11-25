@@ -225,6 +225,13 @@ export class SettingsDialog {
             <div class="b3-form__row" style="font-size:12px;color:var(--b3-theme-on-surface-light);">
                 ${this.i18n.adBlockRulesDesc || "广告过滤为元素隐藏（CSS），不做网络拦截；修改后刷新页签生效。规则语法与 Adblock 一致：##选择器 全站生效，域名##选择器 仅该站点生效，域名#@#选择器 为例外。可直接粘贴 EasyList China 等公开列表的元素隐藏规则。"}
             </div>
+            <div class="b3-form__row">
+                <label>${this.i18n.autoFixScriptMatch || "自动修复油猴脚本匹配模式"}</label>
+                <input id="sb-autofix-match" type="checkbox" ${s.autoFixScriptMatch !== false ? "checked" : ""} />
+            </div>
+            <div class="b3-form__row" style="font-size:12px;color:var(--b3-theme-on-surface-light);">
+                ${this.i18n.autoFixScriptMatchDesc || "开启后自动把油猴脚本里非法的 @match 通配符替换为合法写法，避免页面崩溃。"}
+            </div>
             <div class="b3-form__row sb-settings-actions">
                 <button class="b3-button" id="sb-save">${this.i18n.save}</button>
                 <button class="b3-button b3-button--cancel" id="sb-cancel">${this.i18n.cancel}</button>
@@ -278,6 +285,7 @@ export class SettingsDialog {
                 excludedSites: (root.querySelector("#sb-excluded-sites") as HTMLTextAreaElement).value,
                 adBlockEnabled: (root.querySelector("#sb-adblock") as HTMLInputElement).checked,
                 adBlockRules: (root.querySelector("#sb-adblock-rules") as HTMLTextAreaElement).value,
+                autoFixScriptMatch: (root.querySelector("#sb-autofix-match") as HTMLInputElement)?.checked !== false,
                 newTabExtId: (root.querySelector("#sb-newtab-ext") as HTMLSelectElement)?.value || "",
             };
             await this.store.save(patch);

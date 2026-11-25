@@ -1096,12 +1096,12 @@ class CsPageSession {
             await this.send(
                 "Runtime.evaluate",
                 {
+                    // ★ 用垫片里的安全补发：只直接调用本世界登记的 DOMContentLoaded
+                    // 回调，不在共享 document 上 dispatchEvent（后者会二次触发站点
+                    // 主世界的 React 引导，实测知乎先显示后白屏）。见 buildShim 注释。
                     expression: `(function () {
-                        if (document.readyState === "loading") return "loading";
-                        if (self.__syDomReadyDispatched) return "already";
-                        self.__syDomReadyDispatched = true;
-                        try { document.dispatchEvent(new Event("DOMContentLoaded")); } catch (e) {}
-                        return "dispatched";
+                        try { return window.__syFireDomReady && window.__syFireDomReady(); } catch (e) {}
+                        return "no-shim";
                     })()`,
                     contextId: ctxId,
                     returnByValue: false,
@@ -2500,6 +2500,37 @@ function buildShim(ext: ICsExtInfo, messages: Record<string, any>): string {
 (function () {
     if (window.__syCsRtShim) return;
     window.__syCsRtShim = true;
+
+    // DOMContentLoaded 补发（安全版）：内容脚本在本世界注入时真实 DOMContentLoaded
+    // 早已过去，扩展在其回调里注册的监听器（如 Clip 的 onMessage 复位）会永久错过。
+    // ★ 绝不能在共享 document 上 dispatchEvent(new Event("DOMContentLoaded"))：
+    // 隔离世界与主世界共享同一个 DOM，合成事件会被站点主世界脚本一并收到 ——
+    // 实测知乎的 React 引导把它当成二次 DOMContentLoaded，statsc 重复安装 +
+    // __reactGuardOriginalCreateElement__ 无限递归 → 页面先显示后白屏。
+    // 改为拦截本世界登记的 DOMContentLoaded 回调，补发时只直接调用它们，
+    // 事件不落到共享 DOM，主世界完全无感。
+    var __syDomReadyCbs = [];
+    var __syRealAddEventListener = document.addEventListener.bind(document);
+    document.addEventListener = function (type, fn, opts) {
+        if (type === "DOMContentLoaded" && typeof fn === "function") {
+            __syDomReadyCbs.push(fn);
+        }
+        // 仍登记真实监听器：注入早于 DOMContentLoaded 时走原生触发路径，
+        // 不会因拦截而丢失；晚注入时真实事件已过，登记它也不会再触发。
+        return __syRealAddEventListener(type, fn, opts);
+    };
+    window.__syFireDomReady = function () {
+        if (document.readyState === "loading") return "loading";
+        if (self.__syDomReadyDispatched) return "already";
+        self.__syDomReadyDispatched = true;
+        var ev;
+        try { ev = new Event("DOMContentLoaded"); } catch (e) { ev = { type: "DOMContentLoaded", target: document }; }
+        for (var i = 0; i < __syDomReadyCbs.length; i++) {
+            try { __syDomReadyCbs[i].call(document, ev); } catch (e) {}
+        }
+        return "fired:" + __syDomReadyCbs.length;
+    };
+
     var EXT = ${extData};
     var MESSAGES = ${messagesJson};
     var __seq = 0, __pending = {};

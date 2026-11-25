@@ -152,6 +152,11 @@ export default class BrowserPlugin extends Plugin {
         this.settingsStore = new SettingsStore(this);
         this.annotationStore = new AnnotationStore(this);
         this.extensionHost = new ExtensionHost(this);
+        // 油猴脚本非法 @match 自动修复提醒（SW 垫片 register 时替换，宿主这里提示）
+        this.extensionHost.usInjector.setOnFix((count: number) => {
+            const tpl = this.i18n.scriptMatchFixed || "已自动修复 {0} 个油猴脚本的非法匹配模式，已避免页面崩溃。";
+            showMessage(tpl.replace("{0}", String(count)), 6000, "info");
+        });
 
         // 设置必须在 onload 内完成加载：顶栏图标与 Dock 的注册与否取决于
         // showExtIcon/showXxxDock 开关，注册发生在 onload；onLayoutReady 才加载的话
@@ -1385,6 +1390,8 @@ export default class BrowserPlugin extends Plugin {
     }
 
     onunload(): void {
+        // 退出前把节流中的历史落盘，避免丢失（同步风暴下 reload 频繁，节流窗口可能未到）
+        try { void this.historyStore?.flush(); } catch {}
         // 摘掉本轮登记的全部宿主级资源（入口 banner 会在下一轮再兜一次）
         disposeAllGlobal();
         // 恢复图标显隐（移除注入样式与 body class）

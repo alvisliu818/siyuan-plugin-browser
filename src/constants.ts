@@ -34,6 +34,8 @@ export const DEFAULT_SETTINGS: BrowserSettings = {
     downloadTarget: "assets",
     userAgent: "",
     vmAutoConfirm: true,
+    /** 自动修复油猴脚本中的非法 @match 通配模式，防 Chromium bad Mojo message 崩溃 */
+    autoFixScriptMatch: true,
     proxyMode: "system" as ProxyMode,
     proxyCustomUrl: "",
     enablePreload: true,
