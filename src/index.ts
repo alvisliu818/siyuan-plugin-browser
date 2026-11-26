@@ -581,7 +581,8 @@ export default class BrowserPlugin extends Plugin {
 
     /**
      * 全局链接拦截器：当 interceptAllLinks=true 时，
-     * 拦截思源内所有 http(s) 链接点击，用浏览器插件打开而非系统浏览器。
+     * 拦截思源内所有 http(s) 链接点击（含数据库 URL 单元格、默认被排除的
+     * github.com 等），用浏览器插件打开而非系统浏览器；此时「排除网站」不再生效。
      *
      * 三层拦截（思源打开外链有多条路径，缺一层就会"点链接还是进系统浏览器"）：
      * 1. shell.openExternal patch —— 思源 protyle 点击链接的最终落点
@@ -606,14 +607,12 @@ export default class BrowserPlugin extends Plugin {
                 window.open = (url?: string | URL, target?: string, features?: string): Window | null => {
                     const urlStr = url == null ? "" : String(url);
                     if (urlStr && /^https?:\/\//i.test(urlStr)) {
-                        // 排除网站：不拦截，回退到原始 window.open（触发思源系统浏览器打开）
-                        if (this.isUrlExcluded(urlStr)) {
-                            return this.originalWindowOpen!(urlStr, target, features);
-                        }
+                        // 「所有链接用插件打开」已开启：此处忽略排除网站（force），
+                        // 否则数据库链接（如 github.com 是默认排除项）仍会跳系统浏览器。
                         const newTab = target === "_blank" || !this.getActiveBrowserTab();
                         console.log("[browser-plugin] window.open intercept:", urlStr, "newTab:", newTab);
-                        if (newTab) this.openUrl(urlStr);
-                        else this.openUrlInCurrent(urlStr);
+                        if (newTab) this.openUrl(urlStr, { force: true });
+                        else this.openUrlInCurrent(urlStr, { force: true });
                         return null;
                     }
                     return this.originalWindowOpen!(url, target, features);
@@ -652,8 +651,8 @@ export default class BrowserPlugin extends Plugin {
                 }
 
                 if (!href || !/^https?:\/\//i.test(href)) return;
-                // 排除网站：不拦截，放行让思源默认行为（系统浏览器）处理
-                if (this.isUrlExcluded(href)) return;
+                // 「所有链接用插件打开」开启后，排除网站不再拦住本插件：
+                // 数据库 URL 单元格（github.com 等默认排除项）也遵循该开关。
                 e.preventDefault();
                 e.stopImmediatePropagation();
 
@@ -667,8 +666,8 @@ export default class BrowserPlugin extends Plugin {
                     !this.getActiveBrowserTab();
 
                 console.log("[browser-plugin] click intercept:", href, "newTab:", openNewTab);
-                if (openNewTab) this.openUrl(href);
-                else this.openUrlInCurrent(href);
+                if (openNewTab) this.openUrl(href, { force: true });
+                else this.openUrlInCurrent(href, { force: true });
             };
             document.addEventListener("click", this.globalLinkHandler, true);
             // 中键 auxclick 也拦截（部分浏览器 click 不触发中键）
@@ -710,11 +709,12 @@ export default class BrowserPlugin extends Plugin {
             const plugin = this;
             shell.openExternal = function (url: string, ...rest: any[]) {
                 try {
-                    if (typeof url === "string" && /^https?:\/\//i.test(url) && !plugin.isUrlExcluded(url)) {
+                    // 开关开启时同样忽略排除网站：思源数据库/正文链接最终落点就是这里。
+                    if (typeof url === "string" && /^https?:\/\//i.test(url)) {
                         const newTab = !plugin.getActiveBrowserTab();
                         console.log("[browser-plugin] shell.openExternal intercept:", url, "newTab:", newTab);
-                        if (newTab) plugin.openUrl(url);
-                        else plugin.openUrlInCurrent(url);
+                        if (newTab) plugin.openUrl(url, { force: true });
+                        else plugin.openUrlInCurrent(url, { force: true });
                         return Promise.resolve();
                     }
                 } catch {}
