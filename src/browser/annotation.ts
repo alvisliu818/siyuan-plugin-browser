@@ -172,6 +172,19 @@ export class AnnotationController {
                 }
                 else if (m.type === "openDoc") void this.openDoc(String(m.url || ""));
                 else if (m.type === "saveNote" && m.id) void this.saveNoteFromFloat(String(m.id), String(m.note ?? ""));
+                else if (m.type === "removeDisplay" && m.id) {
+                    // 浮动窗「取消标注 / 取消小字」：复用页内气泡的显示层取消逻辑
+                    const found = this.findItem(String(m.id));
+                    const wv = found ? this.webviews.get(found.urlKey) : null;
+                    const kind = m.kind === "inline" ? "inline" : "hl";
+                    if (!wv) {
+                        this.floatChannel?.postMessage({ type: "displayOff", id: String(m.id), kind, ok: false });
+                    } else {
+                        void this.setDisplayOff(wv, found!.urlKey, { kind, id: String(m.id) })
+                            .then(() => this.floatChannel?.postMessage({ type: "displayOff", id: String(m.id), kind, ok: true }))
+                            .catch(() => this.floatChannel?.postMessage({ type: "displayOff", id: String(m.id), kind, ok: false }));
+                    }
+                }
                 else if (m.id && (m.type === "pin" || m.type === "hide" || m.type === "resize" || m.type === "move" || m.type === "close")) {
                     const w = this.floatWins.get(String(m.id));
                     if (!w || w.isDestroyed()) return;
@@ -301,6 +314,7 @@ export class AnnotationController {
                 id: item.id, quote: item.quote, note: item.note,
                 color: item.color || "yellow", tags: item.tags || [], url,
                 kind: item.kind || "text", shot: item.shot || "",
+                hlOff: item.hlOff === true, inlineOff: item.inlineOff === true,
                 hover: !!payload?.hover,
             };
             const remote = (window as any).require?.("@electron/remote");
