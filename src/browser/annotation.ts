@@ -105,12 +105,19 @@ const ANN_CSS = `
 .sy-ann-swatches{display:flex;gap:4px;align-items:center;margin:6px 0;}
 .sy-ann-bubble .sy-ann-swatches{display:inline-flex;gap:4px;align-items:center;padding:0 6px 0 1px;margin:0 2px 0 0;border-right:1px solid #e5e7eb;}
 .sy-ann-sw{width:14px;height:14px;border-radius:50%;border:2px solid #fff;box-shadow:0 0 0 1px rgba(15,23,42,.12);cursor:pointer;padding:0;}
-.sy-ann-sw.on{box-shadow:0 0 0 2px #2563eb;}
+/* 气泡内的色块同时是 button，需压过 .sy-ann-bubble button 的 transparent/26px 规则 */
+.sy-ann-bubble .sy-ann-sw{width:14px!important;height:14px!important;flex:0 0 14px!important;padding:0!important;border:2px solid #fff!important;border-radius:50%!important;cursor:pointer!important;transition:none!important;}
+.sy-ann-sw.on{box-shadow:0 0 0 2px #2563eb!important;}
 .sy-ann-sw-yellow{background:rgba(255,213,0,.9);}
 .sy-ann-sw-green{background:rgba(120,220,120,.9);}
 .sy-ann-sw-blue{background:rgba(120,180,255,.9);}
 .sy-ann-sw-pink{background:rgba(255,150,200,.9);}
 .sy-ann-sw-purple{background:rgba(190,140,255,.9);}
+.sy-ann-bubble .sy-ann-sw.sy-ann-sw-yellow{background:rgba(255,213,0,.9)!important;}
+.sy-ann-bubble .sy-ann-sw.sy-ann-sw-green{background:rgba(120,220,120,.9)!important;}
+.sy-ann-bubble .sy-ann-sw.sy-ann-sw-blue{background:rgba(120,180,255,.9)!important;}
+.sy-ann-bubble .sy-ann-sw.sy-ann-sw-pink{background:rgba(255,150,200,.9)!important;}
+.sy-ann-bubble .sy-ann-sw.sy-ann-sw-purple{background:rgba(190,140,255,.9)!important;}
 .sy-ann-tags{display:flex;flex-wrap:wrap;gap:4px;margin:6px 0;}
 .sy-ann-tag{font-size:11px;background:#eef;border-radius:3px;padding:1px 6px;cursor:pointer;color:#335;}
 .sy-ann-taginput{font-size:12px;border:1px solid #ddd;border-radius:4px;padding:2px 6px;width:110px;}
