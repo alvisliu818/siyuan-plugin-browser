@@ -16,6 +16,7 @@
     var CSS = [
         ".sy-ann-hl{position:relative;background:rgba(255,213,0,.4);border-radius:2px;cursor:pointer;box-decoration-break:clone;-webkit-box-decoration-break:clone;}",
         ".sy-ann-hl:hover{background:rgba(255,170,0,.6);}",
+        ".sy-ann-hl-off{position:relative;background:transparent!important;color:inherit;border-radius:0;}",
         ".sy-ann-bubble{position:fixed;z-index:2147483645;display:flex;align-items:center;gap:2px;box-sizing:border-box;max-width:calc(100vw - 16px);padding:5px 6px;background:#fff;color:#1f2937;border:1px solid rgba(15,23,42,.12);border-radius:10px;box-shadow:0 8px 24px rgba(15,23,42,.16),0 1px 3px rgba(15,23,42,.08);font:12px/1.4 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;white-space:nowrap;margin:0!important;right:auto!important;bottom:auto!important;}",
         ".sy-ann-bubble *{box-sizing:border-box;}",
         ".sy-ann-bubble button{border:0;background:transparent;color:#374151;cursor:pointer;font:inherit;line-height:1;height:26px;padding:0 8px;border-radius:6px;white-space:nowrap;transition:background .12s ease,color .12s ease;}",
@@ -630,7 +631,8 @@
         for (var j = 0; j < list.length; j++) {
             if (String(list[j].id) === String(id)) list[j].hlOff = true;
         }
-        removeMarks(String(id));
+        // 只去高亮：保留内联小字的位置锚点，避免小字随 mark 一起被拆掉
+        removeMarks(String(id), true);
     };
 
     // 只取消小字：保高亮
@@ -641,23 +643,32 @@
         removeInline(String(id).replace(/[^A-Za-z0-9_-]/g, ""));
     };
 
-    function removeMarks(id) {
+    function removeMarks(id, keepInline) {
         var safeId = String(id).replace(/[^A-Za-z0-9_-]/g, "");
         var marks = document.querySelectorAll('mark.sy-ann-hl[data-ann-id="' + safeId + '"]');
         for (var i = 0; i < marks.length; i++) {
             var m = marks[i];
             var p = m.parentNode;
             if (!p) continue;
-            while (m.firstChild) p.insertBefore(m.firstChild, m);
-            p.removeChild(m);
-            try { p.normalize(); } catch (err) {}
+            if (keepInline) {
+                // 保留一个无高亮的内联锚点：小字是 mark 内的 absolute 子元素，
+                // 直接拆掉 mark 会让小字失去定位祖先而“跟着消失”。
+                var span = document.createElement("span");
+                span.className = "sy-ann-hl-off";
+                while (m.firstChild) span.appendChild(m.firstChild);
+                p.replaceChild(span, m);
+            } else {
+                while (m.firstChild) p.insertBefore(m.firstChild, m);
+                p.removeChild(m);
+                try { p.normalize(); } catch (err) {}
+            }
         }
         // 框选标注的矩形 overlay 一并移除
         var rects = document.querySelectorAll('.sy-ann-rect[data-ann-id="' + safeId + '"]');
         for (var r = 0; r < rects.length; r++) {
             if (rects[r].parentNode) rects[r].parentNode.removeChild(rects[r]);
         }
-        removeInline(safeId);
+        if (!keepInline) removeInline(safeId);
     }
 
     function removeInline(safeId) {
