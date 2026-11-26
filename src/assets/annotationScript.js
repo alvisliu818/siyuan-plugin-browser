@@ -530,6 +530,10 @@
                 };
                 b.__ann = null;
                 try { window.getSelection().removeAllRanges(); } catch (err) {}
+            } else if (act === "close") {
+                // 必须清掉选区：否则紧随其后的 document mouseup 看到选区仍在，
+                // 会立即重新弹出气泡，表现为「点 × 关不掉」。
+                try { window.getSelection().removeAllRanges(); } catch (err) {}
             }
             hideBubble();
         }, true);
