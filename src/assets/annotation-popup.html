@@ -99,6 +99,9 @@
     if (m.type === "autohide") { autoHide = !!m.value; if (!autoHide) cancelHide(); }
     else if (m.type === "markleave") { if (autoHide && !pinned && !hovered) scheduleHide(); }
     else if (m.type === "dragend") {
+      // 宿主在 hover 打开/复用窗口时 setPosition 也会发 dragend；
+      // 那不是用户拖完，不能据此判定「鼠标已离开」而自动收起。
+      if (!dragging) return;
       dragging = false;
       hovered = document.body.matches(":hover");
       if (!hovered && autoHide && !pinned) scheduleHide();
