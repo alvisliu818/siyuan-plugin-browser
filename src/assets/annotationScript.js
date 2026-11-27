@@ -71,8 +71,10 @@
         ".sy-ann-capture-tip{position:fixed;left:8px;top:8px;z-index:2147483647;background:#1a73e8;color:#fff;font-size:12px;padding:3px 8px;border-radius:4px;font-family:sans-serif;}",
         ".sy-ann-bubble .sy-ann-remove{color:#b91c1c;font-size:11px;padding:0 7px;}",
         ".sy-ann-bubble .sy-ann-remove:hover{background:#fef2f2;color:#991b1b;}",
-        ".sy-ann-bubble [data-ann-act='close']{margin-left:2px;padding:0 6px;color:#9ca3af;font-size:16px;}",
-        ".sy-ann-bubble [data-ann-act='close']:hover{background:#f3f4f6;color:#374151;}"
+        /* × 原来只有 23×26px 且右侧紧贴气泡内边距，用户点偏几像素就完全没反应。
+           这里把按钮做成 30×28 的居中方块并加大字号，热区与视觉一致。 */
+        ".sy-ann-bubble [data-ann-act='close']{display:inline-flex!important;align-items:center;justify-content:center;min-width:30px!important;height:28px!important;margin-left:2px;padding:0 8px;border-radius:6px;color:#6b7280;font-size:18px;line-height:1;}",
+        ".sy-ann-bubble [data-ann-act='close']:hover{background:#fee2e2;color:#b91c1c;}"
     ].join("");
 
     function ensureStyle() {
@@ -592,10 +594,24 @@
     // 关闭按钮双保险：pointerdown/click 两个阶段都强制收起。
     // 某些环境 mousedown 被页面/输入法吞掉，或 mouseup 用旧选区把气泡重新弹出来，
     // 只靠气泡自身的 mousedown 会表现为「点 × 关不掉」。
-    function forceCloseBubble(e) {
+    // 另一类真实失败：× 只有 23px 宽、右侧紧邻气泡内边距，点到按钮外几像素时
+    // 脚本完全没有关闭动作（气泡内空白点击不关闭）→ 用户只会觉得「点 × 没反应」。
+    // 因此命中判定改成「× 的矩形外扩 10px」，把热区做厚，点偏也能关。
+    function hitCloseZone(e) {
         var t = e.target;
-        if (!t || !t.closest) return;
-        if (!t.closest('[data-ann-act="close"]')) return;
+        if (t && t.closest && t.closest('[data-ann-act="close"]')) return true;
+        var b = document.getElementById("sy-ann-bubble");
+        if (!b) return false;
+        var cb = b.querySelector('[data-ann-act="close"]');
+        if (!cb) return false;
+        var r = cb.getBoundingClientRect();
+        if (!r.width || !r.height) return false;
+        var pad = 10;
+        return e.clientX >= r.left - pad && e.clientX <= r.right + pad &&
+            e.clientY >= r.top - pad && e.clientY <= r.bottom + pad;
+    }
+    function forceCloseBubble(e) {
+        if (!hitCloseZone(e)) return;
         e.preventDefault();
         e.stopPropagation();
         try { window.getSelection().removeAllRanges(); } catch (err) {}
