@@ -89,8 +89,8 @@ const ANN_CSS = `
 .sy-ann-bubble .sy-ann-create:hover{background:#1d4ed8;}
 .sy-ann-bubble .sy-ann-remove{color:#b91c1c;font-size:11px;padding:0 7px;}
 .sy-ann-bubble .sy-ann-remove:hover{background:#fef2f2;color:#991b1b;}
-.sy-ann-bubble [data-ann-act='close']{margin-left:2px;padding:0 6px;color:#9ca3af;font-size:16px;}
-.sy-ann-bubble [data-ann-act='close']:hover{background:#f3f4f6;color:#374151;}
+.sy-ann-bubble [data-ann-act='close']{display:inline-flex!important;align-items:center;justify-content:center;min-width:30px!important;height:28px!important;margin-left:2px;padding:0 8px;border-radius:6px;color:#6b7280;font-size:18px;line-height:1;}
+.sy-ann-bubble [data-ann-act='close']:hover{background:#fee2e2;color:#b91c1c;}
 .sy-ann-pop{position:fixed!important;z-index:2147483645;max-width:340px;max-height:260px;overflow:auto;background:#fff;color:#222;border:none!important;outline:none;border-radius:10px;box-shadow:0 4px 18px rgba(0,0,0,.18);padding:10px 12px;font-size:13px;line-height:1.5;font-family:sans-serif;word-break:break-word;margin:0!important;right:auto!important;bottom:auto!important;}
 .sy-ann-pop-quote{font-size:12px;color:#666;border-left:3px solid #f5c542;padding-left:8px;margin-bottom:6px;white-space:pre-wrap;}
 .sy-ann-pop-note{white-space:pre-wrap;}
