@@ -589,6 +589,21 @@
         }, 10);
     }, true);
 
+    // 关闭按钮双保险：pointerdown/click 两个阶段都强制收起。
+    // 某些环境 mousedown 被页面/输入法吞掉，或 mouseup 用旧选区把气泡重新弹出来，
+    // 只靠气泡自身的 mousedown 会表现为「点 × 关不掉」。
+    function forceCloseBubble(e) {
+        var t = e.target;
+        if (!t || !t.closest) return;
+        if (!t.closest('[data-ann-act="close"]')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        try { window.getSelection().removeAllRanges(); } catch (err) {}
+        hideBubble();
+    }
+    document.addEventListener("pointerdown", forceCloseBubble, true);
+    document.addEventListener("click", forceCloseBubble, true);
+
     document.addEventListener("keydown", function (e) {
         if (e.key === "Escape") { hideBubble(); }
     });
