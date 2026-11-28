@@ -19,6 +19,16 @@ export function remoteSession(partition: string = BROWSER_PARTITION): any | null
     }
 }
 
+/** 取 Electron userData 路径（扩展 storage / IndexedDB 所在分区的父目录） */
+export function electronUserData(): string | null {
+    try {
+        const remote = (window as any).require?.("@electron/remote");
+        return remote?.app?.getPath?.("userData") || null;
+    } catch {
+        return null;
+    }
+}
+
 /**
  * 打开系统原生文件夹选择器（Windows 资源管理器 / macOS Finder）。
  *

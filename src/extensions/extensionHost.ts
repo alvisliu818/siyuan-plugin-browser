@@ -3,7 +3,8 @@ import type { IWebviewTag } from "../types";
 import { parseExtensionPackage } from "./crx";
 import { EDGE_ADDONS_HOME, downloadEdgeCrxWithFallback, fetchEdgeAddonMeta, parseEdgeAddonId } from "./edgeStore";
 import { disposeCsRuntime, ensureCsRuntime, initCsRuntime, seedExtensionKernelSettings } from "./cs-runtime";
-import { remoteSession } from "../utils/electron";
+import { electronUserData, remoteSession } from "../utils/electron";
+import { BROWSER_PARTITION } from "../constants";
 import { UserscriptInjector } from "./userscriptInjector";
 import { loadRuntimeJson, saveRuntimeJson } from "../storage/runtimeStore";
 import { extractCrx3PublicKey, extensionIdFromPublicKey, injectManifestKey } from "./crxKey";
@@ -248,13 +249,8 @@ export class ExtensionHost {
         const legacyTarget = this.removeLegacyJunction();
         if (this.ensureManifestKeys(legacyTarget || undefined)) {
             // manifest.key 变了 → 原生加载会产生新的（正确的商店）ID；
-            // 先卸掉旧实例，避免同一扩展两份并存。
-            const ses = remoteSession();
-            if (ses?.getAllExtensions && ses.unloadExtension) {
-                for (const x of ses.getAllExtensions()) {
-                    try { ses.unloadExtension(x.id); } catch {}
-                }
-            }
+            // 必须 await 卸载完成，否则 reconcileNative 会复用旧实例。
+            await this.unloadAllNativeExtensions();
         }
         await this.backfillI18nNames();
         await this.injectBackgroundShims();
@@ -2094,6 +2090,76 @@ export class ExtensionHost {
         return m ? m[1].toLowerCase() : "";
     }
 
+    /** 从旧版 petal/extensions.json 里找这个扩展迁移前的 electronId（暴力猴脚本在它的 storage 下） */
+    private legacyElectronIdFor(ext: IInstalledExtension): string {
+        const { fs, path } = nodeModules();
+        const ws = (window as any).siyuan?.config?.system?.workspaceDir;
+        if (!ws) return "";
+        try {
+            const old = path.join(ws, "data", "storage", "petal", this.plugin?.name || "siyuan-plugin-browser", "extensions.json");
+            if (!fs.existsSync(old)) return "";
+            const list = JSON.parse(fs.readFileSync(old, "utf8"));
+            const base = path.basename(String(ext.path || ""));
+            const hit = (list || []).find((x: any) =>
+                x?.id === ext.id || (x?.path && path.basename(String(x.path)) === base)
+            );
+            return String(hit?.electronId || "");
+        } catch {
+            return "";
+        }
+    }
+
+    /** 把旧扩展 ID 下的 chrome.storage / IndexedDB 数据复制到新（商店）ID 下 */
+    private migrateExtensionStorage(oldId: string, newId: string): boolean {
+        if (!oldId || !newId || oldId === newId) return false;
+        const { fs, path } = nodeModules();
+        const userData = electronUserData();
+        if (!userData) return false;
+        const partition = BROWSER_PARTITION.replace(/^persist:/, "");
+        const base = path.join(userData, "Partitions", partition);
+        const pairs: Array<[string, string]> = [
+            [path.join(base, "Local Extension Settings", oldId), path.join(base, "Local Extension Settings", newId)],
+            [
+                path.join(base, "IndexedDB", `chrome-extension_${oldId}_0.indexeddb.leveldb`),
+                path.join(base, "IndexedDB", `chrome-extension_${newId}_0.indexeddb.leveldb`),
+            ],
+        ];
+        const hasData = (dir: string): boolean => {
+            try {
+                let total = 0;
+                for (const name of fs.readdirSync(dir)) {
+                    const st = fs.statSync(path.join(dir, name));
+                    if (st.isFile()) total += st.size;
+                }
+                return total > 4096; // 空的 LevelDB 也有 CURRENT/MANIFEST/LOG，但只有几百字节
+            } catch { return false; }
+        };
+        let migrated = false;
+        for (const [src, dst] of pairs) {
+            try {
+                if (!fs.existsSync(src)) continue;
+                if (fs.existsSync(dst) && hasData(dst)) continue;
+                fs.mkdirSync(path.dirname(dst), { recursive: true });
+                fs.rmSync(dst, { recursive: true, force: true });
+                fs.cpSync(src, dst, { recursive: true });
+                console.log("[browser-plugin] migrated extension storage:", src, "->", dst);
+                migrated = true;
+            } catch (e) {
+                console.warn("[browser-plugin] migrateExtensionStorage failed:", src, "->", dst, e);
+            }
+        }
+        return migrated;
+    }
+
+    /** 卸载 session 里全部扩展；必须 await，否则紧接着 loadExtension 会复用旧 ID 实例 */
+    private async unloadAllNativeExtensions(): Promise<void> {
+        const ses = remoteSession();
+        if (!ses?.getAllExtensions || !ses.unloadExtension) return;
+        for (const x of ses.getAllExtensions()) {
+            try { await ses.unloadExtension(x.id); } catch {}
+        }
+    }
+
     /**
      * 从 CRX3 头提取商店公钥写进 manifest.key：ID 从此由公钥派生，
      * 与扩展目录路径无关，且就是原商店 ID（暴力猴脚本因此不丢）。
@@ -2118,6 +2184,9 @@ export class ExtensionHost {
             if (!pub) continue;
             const key = pub.toString("base64");
             const storeId = extensionIdFromPublicKey(pub, crypto);
+            // 暴力猴脚本在迁移前的 electronId 下，先搬到商店 ID，再让 Chromium 以商店 ID 加载
+            const oldId = this.legacyElectronIdFor(ext) || String(ext.electronId || "");
+            this.migrateExtensionStorage(oldId, storeId);
             if (injectManifestKey(fs, path, ext.path, key)) {
                 console.log("[browser-plugin] pinned extension ID via manifest.key:", storeId, ext.name || ext.path);
                 changed = true;
@@ -2157,12 +2226,7 @@ export class ExtensionHost {
             }
 
             // Windows 下 Chromium 会占用扩展目录文件：先全部卸载，结束后再从新路径重载
-            const ses = remoteSession();
-            if (ses?.getAllExtensions && ses.unloadExtension) {
-                for (const x of ses.getAllExtensions()) {
-                    try { ses.unloadExtension(x.id); } catch {}
-                }
-            }
+            await this.unloadAllNativeExtensions();
 
             const movedPairs: Array<[string, string]> = [];
             try {
