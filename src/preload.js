@@ -114,7 +114,10 @@
             // 注意必须限 http/https 页：扩展页面和弹窗自身不发。
             try {
                 if (/^https?:\/\//i.test(location.href)) {
-                    document.addEventListener("mousedown", function () {
+                    document.addEventListener("mousedown", function (e) {
+                        // 只处理左键：右键的 mousedown 与 Electron context-menu 存在竞态，
+                        // 会把刚打开的右键菜单立刻关掉。右键关闭旧菜单由 context-menu 链路负责。
+                        if (e && e.button !== 0) return;
                         try { ipcRenderer.sendToHost("sy-guest-mousedown"); } catch (e) {}
                     }, true);
                 }

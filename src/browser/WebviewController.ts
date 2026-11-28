@@ -788,7 +788,9 @@ export class WebviewController {
                 // 实测 webview preload 属性不生效），这里用计数器 + 宿主轮询兜底。
                 // 初值取时间戳避免页面重载后与宿主上次值碰撞（重载后从新基数起计）。
                 window.__syGuestMousedownSeq = Date.now() % 1000000000;
-                document.addEventListener('mousedown', function(){
+                document.addEventListener('mousedown', function(e){
+                    // 右键交给 context-menu 链路，避免 mousedown 先关掉刚弹出的右键菜单
+                    if (e && e.button !== 0) return;
                     try { window.__syGuestMousedownSeq++; } catch(e) {}
                 }, true);
                 var isHttp = function(u){
