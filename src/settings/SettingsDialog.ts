@@ -187,6 +187,13 @@ export class SettingsDialog {
                 ${this.i18n.annotationParentPathDesc || "标注文档保存在该路径下，结构为：存放路径 → 网站域名 → 网页标注文档。选中网页文字点「标注」即写入对应文档；重新打开网页会自动恢复高亮位置。"}
             </div>
             <div class="b3-form__row">
+                <label>${this.i18n.showAnnBubble || "选中文字显示标注气泡"}</label>
+                <input id="sb-ann-bubble" type="checkbox" ${s.showAnnBubble !== false ? "checked" : ""} />
+            </div>
+            <div class="b3-form__row" style="font-size:12px;color:var(--b3-theme-on-surface-light);">
+                ${this.i18n.showAnnBubbleDesc || "选中网页文字时，在选区旁显示「标注」悬浮气泡；关闭后选中文字不再弹气泡，仍可通过网页右键菜单「标注」创建标注。"}
+            </div>
+            <div class="b3-form__row">
                 <label>${this.i18n.showAnnRemove || "选区气泡显示「取消高亮/小字」"}</label>
                 <input id="sb-ann-remove" type="checkbox" ${s.showAnnRemove !== false ? "checked" : ""} />
             </div>
@@ -322,6 +329,7 @@ export class SettingsDialog {
                     excerptAssets: (root.querySelector("#sb-excerpt-assets") as HTMLInputElement).checked,
                     annotationNotebook: (root.querySelector("#sb-ann-nb") as HTMLSelectElement)?.value || "",
                     annotationParentPath: (root.querySelector("#sb-ann-path") as HTMLInputElement)?.value.trim() || "/网页标注",
+                    showAnnBubble: (root.querySelector("#sb-ann-bubble") as HTMLInputElement)?.checked !== false,
                     showAnnRemove: (root.querySelector("#sb-ann-remove") as HTMLInputElement)?.checked !== false,
                     showAnnFloat: (root.querySelector("#sb-ann-float") as HTMLInputElement)?.checked !== false,
                     interceptAllLinks: (root.querySelector("#sb-intercept-all") as HTMLInputElement).checked,

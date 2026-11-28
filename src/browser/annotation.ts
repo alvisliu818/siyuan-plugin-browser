@@ -426,6 +426,14 @@ export class AnnotationController {
         }
     }
 
+    /** 设置开关变更后回刷各页内选区气泡显隐（show 显式传新鲜值） */
+    applyBubbleVisibility(show?: boolean): void {
+        const v = show === undefined ? this.getSettings().showAnnBubble !== false : !!show;
+        for (const wv of this.webviews.values()) {
+            wv.executeJavaScript("window.__syAnnSetBubbleVisible && window.__syAnnSetBubbleVisible(" + JSON.stringify(v) + ");").catch(() => {});
+        }
+    }
+
     /** 设置开关变更后回刷各页内选区气泡「取消高亮/小字」按钮显隐 */
     applyRemoveVisibility(show?: boolean): void {
         const v = show === undefined ? this.getSettings().showAnnRemove !== false : !!show;
@@ -550,7 +558,7 @@ export class AnnotationController {
             }
             this.pageCache.set(urlKey, items);
             this.webviews.set(urlKey, webview);
-            const script = annotationScriptSource + "\nwindow.__syAnnInit(" + JSON.stringify(items) + "," + JSON.stringify(!!this.getSettings().showAnnInline) + "," + JSON.stringify(this.getSettings().showAnnRemove !== false) + ");";
+            const script = annotationScriptSource + "\nwindow.__syAnnInit(" + JSON.stringify(items) + "," + JSON.stringify(!!this.getSettings().showAnnInline) + "," + JSON.stringify(this.getSettings().showAnnRemove !== false) + "," + JSON.stringify(this.getSettings().showAnnBubble !== false) + ");";
             // 样式必须先于脚本经 insertCSS 注入（不受页面 meta CSP 限制）；
             // 页内 ensureStyle 只作兜底
             try {

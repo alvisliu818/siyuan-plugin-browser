@@ -91,6 +91,7 @@
 
     var list = window.__syAnnList = [];
     var removeVisible = true;
+    var bubbleVisible = true; // 选中文字后的悬浮气泡（宿主设置 showAnnBubble）
     var captureId = null;     // 框选模式:正在为哪条标注重新框选(null=新建)
     var reanchorPending = null; // 文字改锚模式:待重新选中的标注 id // 选区气泡是否显示「取消高亮/小字」（宿主设置开关，__syAnnInit/SetRemoveVisible 下发）
 
@@ -561,6 +562,7 @@
     document.addEventListener("mouseup", function (e) {
         // 气泡自身的点击不参与选区判定
         if (e.target && e.target.closest && e.target.closest(".sy-ann-bubble")) return;
+        if (!bubbleVisible) { hideBubble(); return; }
         setTimeout(function () {
             var sel = window.getSelection();
             if (!sel || !sel.rangeCount || sel.isCollapsed) { hideBubble(); return; }
@@ -643,10 +645,11 @@
 
     // ===== 宿主入口 =====
 
-    window.__syAnnInit = function (items, showInline, showRemove) {
+    window.__syAnnInit = function (items, showInline, showRemove, showBubble) {
         ensureStyle();
         if (showInline !== undefined) inlineVisible = !!showInline;
         if (showRemove !== undefined) removeVisible = !!showRemove;
+        if (showBubble !== undefined) bubbleVisible = !!showBubble;
         list.length = 0;
         for (var i = 0; i < (items || []).length; i++) list.push(items[i]);
         window.__syAnnRender();
@@ -664,6 +667,12 @@
     window.__syAnnSetHlVisible = function (v) {
         var d = document.documentElement;
         if (d) d.classList.toggle("sy-ann-hl-hidden", !v);
+    };
+
+    // 设置开关：选中文字时是否显示选区气泡
+    window.__syAnnSetBubbleVisible = function (v) {
+        bubbleVisible = !!v;
+        if (!bubbleVisible) hideBubble();
     };
 
     // 设置开关：显示/隐藏选区气泡「取消高亮/小字」按钮
