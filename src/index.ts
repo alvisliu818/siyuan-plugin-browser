@@ -607,11 +607,7 @@ export default class BrowserPlugin extends Plugin {
                 this.originalWindowOpen = window.open.bind(window);
                 window.open = (url?: string | URL, target?: string, features?: string): Window | null => {
                     const urlStr = url == null ? "" : String(url);
-                    if (urlStr && /^https?:\/\//i.test(urlStr)) {
-                        // 排除网站：不拦截，回退到原始 window.open（触发思源系统浏览器打开）
-                        if (this.isUrlExcluded(urlStr)) {
-                            return this.originalWindowOpen!(urlStr, target, features);
-                        }
+                    if (urlStr && this.shouldInterceptLink(urlStr)) {
                         const newTab = target === "_blank" || !this.getActiveBrowserTab();
                         console.log("[browser-plugin] window.open intercept:", urlStr, "newTab:", newTab);
                         if (newTab) this.openUrl(urlStr);
@@ -654,8 +650,8 @@ export default class BrowserPlugin extends Plugin {
                 }
 
                 if (!href || !/^https?:\/\//i.test(href)) return;
-                // 排除网站：不拦截，放行让思源默认行为（系统浏览器）处理
-                if (this.isUrlExcluded(href)) return;
+                // 排除网站 / 思源自身页面：不拦截，放行让思源默认行为处理
+                if (!this.shouldInterceptLink(href)) return;
                 e.preventDefault();
                 e.stopImmediatePropagation();
 
@@ -712,7 +708,7 @@ export default class BrowserPlugin extends Plugin {
             const plugin = this;
             shell.openExternal = function (url: string, ...rest: any[]) {
                 try {
-                    if (typeof url === "string" && /^https?:\/\//i.test(url) && !plugin.isUrlExcluded(url)) {
+                    if (typeof url === "string" && plugin.shouldInterceptLink(url)) {
                         const newTab = !plugin.getActiveBrowserTab();
                         console.log("[browser-plugin] shell.openExternal intercept:", url, "newTab:", newTab);
                         if (newTab) plugin.openUrl(url);
@@ -813,6 +809,35 @@ export default class BrowserPlugin extends Plugin {
         } else {
             this.openUrl(url, opts);
         }
+    }
+
+    /**
+     * 判断 URL 是否指向思源自身（与当前界面同源）。
+     *
+     * 典型场景：开启「在独立窗口中打开设置界面」后，思源前端调用
+     * `window.open("https://127.0.0.1:1933/stage/build/app/settings.html?settingsWindowToken=...", "siyuan-settings-...")`，
+     * 主进程 setWindowOpenHandler 按预授权放行并创建窗口。若全局链接拦截把这类 URL
+     * 当外链劫持并返回 null，思源的 `!window.open(...)` 判空会直接抛
+     * "Could not open the settings window"。同源 URL 必须交回原生逻辑。
+     *
+     * 这里刻意按同源而非只匹配 settings.html：思源的文档独立窗口等其他内部窗口
+     * 也走 window.open，只放行设置页会留下同类问题。
+     */
+    isSiyuanInternalUrl(url: string): boolean {
+        try {
+            return new URL(url, window.location.origin).origin === window.location.origin;
+        } catch {
+            return false;
+        }
+    }
+
+    /**
+     * 是否需要把链接劫持到插件浏览器：仅 http(s) 外链，且不是排除网站、
+     * 不是思源自身页面。三层拦截（shell.openExternal / window.open / click）
+     * 共用同一判定，避免某层漏放行。
+     */
+    private shouldInterceptLink(url: string): boolean {
+        return /^https?:\/\//i.test(url) && !this.isUrlExcluded(url) && !this.isSiyuanInternalUrl(url);
     }
 
     /** 判断 URL 是否在排除网站列表中（匹配则用系统默认浏览器打开） */
