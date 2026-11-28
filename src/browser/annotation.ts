@@ -613,6 +613,8 @@ export class AnnotationController {
                 page = await this.ensurePageDoc(url, urlKey, title, s);
             }
             if (!page) return;
+            // 来源/创建时间必须在首条标注之前
+            await this.ensureDocMetaTop(page.docId, url);
 
             const now = Date.now();
             const annId = "ann-" + now.toString(36) + "-" + Math.random().toString(36).slice(2, 8);
@@ -683,6 +685,7 @@ export class AnnotationController {
             return;
         }
         try {
+            await this.ensureDocMetaTop(page.docId, url);
             const plugin = (window as any).browserPlugin;
             openTab({ app: plugin?.app, doc: { id: page.docId, action: [] } } as any);
         } catch (e) {
@@ -781,10 +784,16 @@ export class AnnotationController {
 
     /** 插入锚点两级块（列表项锚点 + 嵌套批注项），从返回 DOM 解析块 id */
     private async insertAnchorBlocks(pageDocId: string, anchorMd: string): Promise<{ anchorId: string; noteItemId: string }> {
+        // 必须带 previousID=末尾块：不传时内核会把新块插到文档最前（抢到
+        // 「来源/创建时间」之前，且标注变成倒序）
+        let previousID = "";
+        const tops = await this.getDocTopBlocks(pageDocId);
+        if (tops.length) previousID = String(tops[tops.length - 1]?.id || "");
         const ins: any = await fetchSyncPost("/api/block/insertBlock", {
             parentID: pageDocId,
             dataType: "markdown",
             data: anchorMd,
+            ...(previousID ? { previousID } : {}),
         });
         if (ins?.code !== 0) throw new Error(ins?.msg || "insertBlock failed");
             // 从返回的 DOM（ops[0].data）里按 data-type 解析各层级块 id，确定性取 id
@@ -871,6 +880,8 @@ export class AnnotationController {
             let page = this.store.find(urlKey);
             if (!page) page = await this.ensurePageDoc(url, urlKey, title, s);
             if (!page) return;
+            // 来源/创建时间必须在首条标注之前
+            await this.ensureDocMetaTop(page.docId, url);
             const now = Date.now();
             const annId = "ann-" + now.toString(36) + "-" + Math.random().toString(36).slice(2, 8);
             const annUrl = url + "#syann=" + annId;
@@ -983,6 +994,101 @@ export class AnnotationController {
         }
     }
 
+    /** 标注文档首块元信息（来源 + 创建时间，列表两条，保持旧版观感） */
+    private metaMarkdown(url: string, createdAt: number): string {
+        const d = new Date(createdAt);
+        return "- [来源](" + url + ")\n- 创建于 " + d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate());
+    }
+
+    /** 顶层块是否文档元信息（来源 / 创建于） */
+    private static isDocMetaRow(row: any): boolean {
+        const t = String(row?.content || "").trim();
+        if (row?.type === "l") {
+            return t.length < 200 && /来源/.test(t) && (/创建于/.test(t) || /https?:\/\//.test(t));
+        }
+        return (/^来源[：:\s]/.test(t) && /https?:\/\//.test(t)) || /^创建于\s*\d{4}-\d{2}-\d{2}/.test(t);
+    }
+
+    /**
+     * 文档顶层子块（真实文档顺序）。
+     * 不能用 SQL ORDER BY sort：并列 sort 值（新建块常同为 10/20）下顺序不可靠，
+     * 会把元信息误判成不在首位。
+     */
+    private async getDocTopBlocks(docId: string): Promise<any[]> {
+        try {
+            const r: any = await fetchSyncPost("/api/block/getChildBlocks", { id: docId });
+            return Array.isArray(r?.data) ? r.data : [];
+        } catch {
+            return [];
+        }
+    }
+
+    /** 建文档后等元信息块真正落库：否则紧接着的首条标注 insertBlock 会插到它前面 */
+    private async waitDocBlocks(docId: string, timeoutMs = 3000): Promise<void> {
+        const start = Date.now();
+        while (Date.now() - start < timeoutMs) {
+            if ((await this.getDocTopBlocks(docId)).length) return;
+            await new Promise((r) => setTimeout(r, 100));
+        }
+    }
+
+    /** 把块移到文档最前：先移到首块之后，再把原首块移到它之后（两步交换） */
+    private async moveBlockToTop(docId: string, blockId: string, firstId: string): Promise<void> {
+        if (!blockId || !firstId || blockId === firstId) return;
+        await fetchSyncPost("/api/block/moveBlock", { id: blockId, previousID: firstId, parentID: docId });
+        await fetchSyncPost("/api/block/moveBlock", { id: firstId, previousID: blockId, parentID: docId });
+    }
+
+    /** 文档创建时间（SQL created: yyyyMMddHHmmss），失败取当前时间 */
+    private async docCreatedAt(docId: string): Promise<number> {
+        try {
+            const dq: any = await fetchSyncPost("/api/query/sql", {
+                stmt: "SELECT created FROM blocks WHERE id='" + docId + "'",
+            });
+            const raw = String(dq?.data?.[0]?.created || "");
+            if (/^\d{14}$/.test(raw)) {
+                return new Date(
+                    +raw.slice(0, 4), +raw.slice(4, 6) - 1, +raw.slice(6, 8),
+                    +raw.slice(8, 10), +raw.slice(10, 12), +raw.slice(12, 14),
+                ).getTime();
+            }
+        } catch {}
+        return Date.now();
+    }
+
+    /**
+     * 「来源 / 创建时间」归位到标注文档最前面（首条标注之前），并去重。
+     * 旧版曾因 createDocWithMd 落库与首条 insertBlock 的竞态，把首条标注插到了
+     * 元信息之前；每次新建标注 / 打开标注文档前校正一次，已归位时只多一次查询。
+     */
+    private async ensureDocMetaTop(docId: string, url: string): Promise<void> {
+        try {
+            const kids = await this.getDocTopBlocks(docId);
+            if (!kids.length) return; // 空文档：等首条标注落库后再校正
+            const metas = kids.filter((r) => AnnotationController.isDocMetaRow(r));
+            if (metas.length === 1 && String(metas[0].id) === String(kids[0].id)) return; // 已归位
+            const keepId = metas.length ? String(metas[0].id) : "";
+            for (const m of metas.slice(1)) {
+                try { await fetchSyncPost("/api/block/deleteBlock", { id: m.id }); } catch {}
+            }
+            const after = await this.getDocTopBlocks(docId);
+            if (!after.length) return;
+            const firstId = String(after[0].id);
+            let metaId = keepId;
+            if (!metaId) {
+                // 缺元信息：先追加，再两步交换到最前（内核没有「插到文档最前」的 API）
+                const ins: any = await fetchSyncPost("/api/block/insertBlock", {
+                    parentID: docId, dataType: "markdown", data: this.metaMarkdown(url, await this.docCreatedAt(docId)),
+                });
+                const ops = (Array.isArray(ins?.data) ? ins.data : [ins?.data])[0]?.doOperations || [];
+                metaId = String(ops[0]?.id || "");
+            }
+            await this.moveBlockToTop(docId, metaId, firstId);
+        } catch (e) {
+            console.warn("[browser-plugin] annotation doc meta normalize failed:", e);
+        }
+    }
+
     /** 定位/创建页面标注文档（存放路径 → 域名 → 页面标题） */
     private async ensurePageDoc(url: string, urlKey: string, title: string, s: BrowserSettings): Promise<AnnotationPageInfo | null> {
         let domain = "";
@@ -1000,12 +1106,12 @@ export class AnnotationController {
             docId = String(q?.data?.[0]?.root_id || "");
         } catch {}
         if (!docId) {
-            const d = new Date();
-            const md = "- [来源](" + url + ")\n- 创建于 " + d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate());
+            // 元信息随建文档一次写入（列表两条，位于文档开头）；返回前等它落库，
+            // 否则紧接着的首条标注 insertBlock 会插到「来源/创建时间」之前（历史竞态）
             const r: any = await fetchSyncPost("/api/filetree/createDocWithMd", {
                 notebook: s.annotationNotebook,
                 path: hpath,
-                markdown: md,
+                markdown: this.metaMarkdown(url, Date.now()),
                 // 内核 fileTreeCreateContext 恒携带该键，缺省 false 时 create 广播不会被
                 // 原生文档树消费（Files.ts 仅在 listDocTree=true 时 selectItem），文档不显示
                 listDocTree: true,
@@ -1015,6 +1121,8 @@ export class AnnotationController {
                 return null;
             }
             docId = String(r.data);
+            // 等元信息块真正落库再返回：否则首条标注的 insertBlock 会抢在它前面
+            await this.waitDocBlocks(docId);
         }
         const info: AnnotationPageInfo = { docId, title: docTitle, domain, createdAt: Date.now() };
         await this.store.upsert(urlKey, info);
