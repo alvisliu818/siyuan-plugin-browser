@@ -407,7 +407,7 @@ export default class BrowserPlugin extends Plugin {
         this.settingsStore.onChange(() => {
             this.applyIconVisibility();
             const s2 = this.settingsStore.get();
-            for (const t of this.tabInstances.values()) t.applyAnnSettings(s2.showAnnInline, s2.showAnnRemove !== false);
+            for (const t of this.tabInstances.values()) t.applyAnnSettings(s2.showAnnInline, s2.showAnnRemove !== false, s2.showAnnBubble !== false);
         });
     }
 
@@ -1287,6 +1287,14 @@ export default class BrowserPlugin extends Plugin {
             direction: "row",
             description: "标注文档保存在该路径下，结构为：存放路径 → 网站域名 → 网页标注文档；默认 /网页标注。",
             createActionElement: () => makeInput("annotationParentPath", s.annotationParentPath || "/网页标注", { placeholder: "/网页标注" }),
+        });
+
+        // 选中文字的标注气泡
+        setting.addItem({
+            title: this.i18n.showAnnBubble || "选中文字显示标注气泡",
+            direction: "row",
+            description: this.i18n.showAnnBubbleDesc || "选中网页文字时，在选区旁显示「标注」悬浮气泡；关闭后选中文字不再弹气泡，仍可通过网页右键菜单「标注」创建标注。",
+            createActionElement: () => makeCheckbox("showAnnBubble", s.showAnnBubble !== false),
         });
 
         // 新标签页扩展（chrome_url_overrides.newtab 页作为新页签默认页）

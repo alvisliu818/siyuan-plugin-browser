@@ -428,7 +428,7 @@ export class WebviewController {
                     this.webview.executeJavaScript(`fetch(${JSON.stringify(src)}).then(r=>r.blob()).then(b=>{const r=new FileReader();r.onload=()=>navigator.clipboard.write([new ClipboardItem({'image/png':b})]);r.readAsArrayBuffer(b);});`).catch(() => {});
                 },
                 excerpt: (mode) => this.callbacks.onExcerpt?.(mode),
-                annotate: () => this.annotateFromContextMenu(params.selectionText),
+                annotate: (hasSelection) => this.annotateFromContextMenu(hasSelection ? params.selectionText : ""),
                 onExtensionMenuItem: (item) => this.onExtMenuItem?.(item),
             }, this.extMenuProvider ? this.extMenuProvider() : []);
         });
@@ -450,7 +450,9 @@ export class WebviewController {
         })()`;
         const fallback = () => {
             const quote = String(fallbackText || "").replace(/\s+/g, " ").trim();
+            // 无选区右键：走页面级标注（quote 为空）
             if (quote) this.callbacks.onAnnCreate?.({ quote });
+            else this.callbacks.onAnnCreate?.({});
         };
         try {
             this.webview.executeJavaScript(script)

@@ -1866,9 +1866,10 @@ export class BrowserTab {
      * - 打开标注文档：跳转到当前页对应的思源标注文档
      */
     /** 设置变更（标注小字/取消按钮开关）回刷页内标注 UI */
-    applyAnnSettings(show?: boolean, showRemove?: boolean): void {
+    applyAnnSettings(show?: boolean, showRemove?: boolean, showBubble?: boolean): void {
         this.annotation?.applyInlineVisibility(show);
         this.annotation?.applyRemoveVisibility(showRemove);
+        this.annotation?.applyBubbleVisibility(showBubble);
     }
 
     private async showAnnotationMenu(x?: number, y?: number): Promise<void> {

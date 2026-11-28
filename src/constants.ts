@@ -43,6 +43,7 @@ export const DEFAULT_SETTINGS: BrowserSettings = {
     annotationNotebook: "",
     annotationParentPath: "/网页标注",
     showAnnInline: true,
+    showAnnBubble: true,
     showAnnRemove: true,
     showAnnFloat: true,
     excerptParentPath: "/",

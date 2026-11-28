@@ -68,8 +68,8 @@ export function showWebViewContextMenu(
         saveAs?: (url: string, suggestedName?: string) => void;
         copyImage?: (src: string) => void;
         excerpt?: (mode: "article" | "part") => void;
-        /** 选中文字标注到思源（右键菜单入口，与选区气泡同一链路） */
-        annotate?: () => void;
+        /** 标注到思源：有选区→选中文字，无选区→整页（右键菜单入口） */
+        annotate?: (hasSelection: boolean) => void;
         /** 点击扩展菜单项（触发 SW 的 onClicked） */
         onExtensionMenuItem?: (item: IExtensionMenuItem) => void;
     },
@@ -161,13 +161,17 @@ export function showWebViewContextMenu(
         label: i18n.excerpt || "摘录到思源",
         click: () => callbacks.excerpt?.("article"),
     });
-    if (params.selectionText) {
-        menu.addItem({
-            id: "annotateSelection",
-            iconHTML: iconExcerpt(),
-            label: i18n.annotateSelection || "标注",
-            click: () => callbacks.annotate?.(),
-        });
+    // 标注：始终显示；有选区标注选中文字，无选区标注整页
+    const hasSelection = !!String(params.selectionText || "").trim();
+    menu.addItem({
+        id: "annotate",
+        iconHTML: iconExcerpt(),
+        label: hasSelection
+            ? (i18n.annotateSelection || "标注选中文字")
+            : (i18n.annotatePageMenu || "标注此页"),
+        click: () => callbacks.annotate?.(hasSelection),
+    });
+    if (hasSelection) {
         menu.addItem({
             id: "excerptPart",
             iconHTML: iconExcerpt(),
