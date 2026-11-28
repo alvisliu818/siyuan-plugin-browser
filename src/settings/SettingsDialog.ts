@@ -1,8 +1,9 @@
-import { Dialog, showMessage } from "siyuan";
+import { confirm, Dialog, showMessage } from "siyuan";
 import type { SettingsStore } from "../storage/settingsStore";
 import type { BrowserSettings, DownloadTarget, ProxyMode } from "../types";
 import { SEARCH_ENGINES } from "../constants";
 import { listNotebooks } from "../browser/excerpt";
+import { pickFolder } from "../utils/electron";
 
 /** 设置对话框 */
 export class SettingsDialog {
@@ -204,6 +205,20 @@ export class SettingsDialog {
                 <button class="b3-button" id="sb-ext-manager">${this.i18n.extManageOpen || "管理扩展..."}</button>
             </div>
             <div class="b3-form__row">
+                <label title="${escapeAttr(this.i18n.extensionsDirDesc || "")}">${this.i18n.extensionsDir || "扩展数据目录"}</label>
+                <div style="display:flex;gap:6px;align-items:center;flex:1;min-width:0;">
+                    <input id="sb-ext-dir" type="text" value="${escapeAttr(s.extensionsDir || "")}" placeholder="${escapeAttr(this.i18n.extensionsDirDefault || "留空 = 库内默认目录")}" style="flex:1;min-width:0;"/>
+                    <button class="b3-button b3-button--outline" id="sb-pick-ext-dir" type="button">${this.i18n.pickFolder || "选择文件夹..."}</button>
+                </div>
+            </div>
+            <div class="b3-form__row" style="font-size:12px;color:var(--b3-theme-on-surface-light);">
+                ${escapeAttr(this.i18n.extensionsDirDesc || "选择库外文件夹存放已安装扩展与 Edge 下载缓存；留空则使用库内默认目录。")}
+            </div>
+            <div class="b3-form__row">
+                <label title="${escapeAttr(this.i18n.extensionsDirDesc || "")}">${this.i18n.migrateExtensionsData || "保存时迁移已有扩展数据"}</label>
+                <input id="sb-migrate-ext-dir" type="checkbox" checked />
+            </div>
+            <div class="b3-form__row">
                 <label>${this.i18n.interceptAllLinks}</label>
                 <input id="sb-intercept-all" type="checkbox" ${s.interceptAllLinks ? "checked" : ""} />
             </div>
@@ -242,6 +257,8 @@ export class SettingsDialog {
 
     /** 由外部注入扩展宿主入口（BrowserTab 构造 SettingsDialog 时设置） */
     extensionOpener?: () => void;
+    /** 由外部注入：扩展数据目录变更后的迁移入口；返回 ok=false 时阻止保存新路径 */
+    extensionsDirMigrator?: (target: string) => Promise<{ ok: boolean; error?: string; moved?: number }>;
 
     private bindEvents(original: BrowserSettings): void {
         const root = this.dialog!.element;
@@ -259,38 +276,101 @@ export class SettingsDialog {
             }
         });
 
+        const pickBtn = root.querySelector("#sb-pick-ext-dir") as HTMLButtonElement | null;
+        pickBtn?.addEventListener("click", async () => {
+            const input = root.querySelector("#sb-ext-dir") as HTMLInputElement;
+            try {
+                const picked = await pickFolder({
+                    title: this.i18n.pickExtensionsDir || "选择扩展数据目录",
+                    defaultPath: input.value.trim() || undefined,
+                });
+                if (picked) input.value = picked;
+            } catch (e: any) {
+                showMessage(
+                    (this.i18n.pickFolderFailed || "无法打开文件夹选择器，请手动输入绝对路径。") +
+                        " " + String(e?.message || e),
+                    4000,
+                    "error"
+                );
+            }
+        });
+
         root.querySelector("#sb-save")!.addEventListener("click", async () => {
-            const patch: Partial<BrowserSettings> = {
-                homepage: (root.querySelector("#sb-homepage") as HTMLInputElement).value.trim() || "about:blank",
-                searchEngine: engineSel.value,
-                customSearchUrl: (root.querySelector("#sb-custom-search") as HTMLInputElement)?.value.trim() || "",
-                historyLimit: parseInt((root.querySelector("#sb-history-limit") as HTMLInputElement).value, 10) || 5000,
-                recordHistory: (root.querySelector("#sb-record-history") as HTMLInputElement).checked,
-                vmAutoConfirm: (root.querySelector("#sb-vm-auto-confirm") as HTMLInputElement)?.checked !== false,
-                downloadTarget: (root.querySelector("#sb-download-target") as HTMLSelectElement).value as DownloadTarget,
-                userAgent: (root.querySelector("#sb-useragent") as HTMLInputElement).value.trim(),
-                proxyMode: ((root.querySelector("#sb-proxy-mode") as HTMLSelectElement)?.value || "system") as ProxyMode,
-                proxyCustomUrl: (root.querySelector("#sb-proxy-url") as HTMLInputElement)?.value.trim() || "",
-                enablePreload: (root.querySelector("#sb-preload") as HTMLInputElement).checked,
-            popupDevtools: (root.querySelector("#sb-popup-devtools") as HTMLInputElement).checked,
-                excerptNotebook: (root.querySelector("#sb-excerpt-nb") as HTMLSelectElement).value,
-                excerptParentPath: (root.querySelector("#sb-excerpt-path") as HTMLInputElement).value.trim() || "/",
-                excerptTags: (root.querySelector("#sb-excerpt-tags") as HTMLInputElement).value.trim(),
-                excerptAssets: (root.querySelector("#sb-excerpt-assets") as HTMLInputElement).checked,
-                annotationNotebook: (root.querySelector("#sb-ann-nb") as HTMLSelectElement)?.value || "",
-                annotationParentPath: (root.querySelector("#sb-ann-path") as HTMLInputElement)?.value.trim() || "/网页标注",
-                showAnnRemove: (root.querySelector("#sb-ann-remove") as HTMLInputElement)?.checked !== false,
-                showAnnFloat: (root.querySelector("#sb-ann-float") as HTMLInputElement)?.checked !== false,
-                interceptAllLinks: (root.querySelector("#sb-intercept-all") as HTMLInputElement).checked,
-                excludedSites: (root.querySelector("#sb-excluded-sites") as HTMLTextAreaElement).value,
-                adBlockEnabled: (root.querySelector("#sb-adblock") as HTMLInputElement).checked,
-                adBlockRules: (root.querySelector("#sb-adblock-rules") as HTMLTextAreaElement).value,
-                autoFixScriptMatch: (root.querySelector("#sb-autofix-match") as HTMLInputElement)?.checked !== false,
-                newTabExtId: (root.querySelector("#sb-newtab-ext") as HTMLSelectElement)?.value || "",
+            const extensionsDir = (root.querySelector("#sb-ext-dir") as HTMLInputElement | null)?.value.trim() || "";
+            if (extensionsDir && !isAbsolutePath(extensionsDir)) {
+                showMessage(this.i18n.extensionsDirInvalid || "扩展数据目录必须是绝对路径。", 4000, "error");
+                return;
+            }
+
+            const doSave = async (migrated: number) => {
+                const patch: Partial<BrowserSettings> = {
+                    homepage: (root.querySelector("#sb-homepage") as HTMLInputElement).value.trim() || "about:blank",
+                    searchEngine: engineSel.value,
+                    customSearchUrl: (root.querySelector("#sb-custom-search") as HTMLInputElement)?.value.trim() || "",
+                    historyLimit: parseInt((root.querySelector("#sb-history-limit") as HTMLInputElement).value, 10) || 5000,
+                    recordHistory: (root.querySelector("#sb-record-history") as HTMLInputElement).checked,
+                    vmAutoConfirm: (root.querySelector("#sb-vm-auto-confirm") as HTMLInputElement)?.checked !== false,
+                    downloadTarget: (root.querySelector("#sb-download-target") as HTMLSelectElement).value as DownloadTarget,
+                    userAgent: (root.querySelector("#sb-useragent") as HTMLInputElement).value.trim(),
+                    proxyMode: ((root.querySelector("#sb-proxy-mode") as HTMLSelectElement)?.value || "system") as ProxyMode,
+                    proxyCustomUrl: (root.querySelector("#sb-proxy-url") as HTMLInputElement)?.value.trim() || "",
+                    enablePreload: (root.querySelector("#sb-preload") as HTMLInputElement).checked,
+                    popupDevtools: (root.querySelector("#sb-popup-devtools") as HTMLInputElement).checked,
+                    excerptNotebook: (root.querySelector("#sb-excerpt-nb") as HTMLSelectElement).value,
+                    excerptParentPath: (root.querySelector("#sb-excerpt-path") as HTMLInputElement).value.trim() || "/",
+                    excerptTags: (root.querySelector("#sb-excerpt-tags") as HTMLInputElement).value.trim(),
+                    excerptAssets: (root.querySelector("#sb-excerpt-assets") as HTMLInputElement).checked,
+                    annotationNotebook: (root.querySelector("#sb-ann-nb") as HTMLSelectElement)?.value || "",
+                    annotationParentPath: (root.querySelector("#sb-ann-path") as HTMLInputElement)?.value.trim() || "/网页标注",
+                    showAnnRemove: (root.querySelector("#sb-ann-remove") as HTMLInputElement)?.checked !== false,
+                    showAnnFloat: (root.querySelector("#sb-ann-float") as HTMLInputElement)?.checked !== false,
+                    interceptAllLinks: (root.querySelector("#sb-intercept-all") as HTMLInputElement).checked,
+                    excludedSites: (root.querySelector("#sb-excluded-sites") as HTMLTextAreaElement).value,
+                    adBlockEnabled: (root.querySelector("#sb-adblock") as HTMLInputElement).checked,
+                    adBlockRules: (root.querySelector("#sb-adblock-rules") as HTMLTextAreaElement).value,
+                    autoFixScriptMatch: (root.querySelector("#sb-autofix-match") as HTMLInputElement)?.checked !== false,
+                    newTabExtId: (root.querySelector("#sb-newtab-ext") as HTMLSelectElement)?.value || "",
+                    extensionsDir,
+                };
+                await this.store.save(patch);
+                const suffix = migrated > 0
+                    ? "（" + (this.i18n.extensionsDirMigrated || "已迁移 {0} 项").replace("{0}", String(migrated)) + "）"
+                    : "";
+                showMessage(this.i18n.save + " ✓" + suffix, 2500, "info");
+                this.dialog?.destroy();
             };
-            await this.store.save(patch);
-            showMessage(this.i18n.save + " ✓", 2000, "info");
-            this.dialog?.destroy();
+
+            const changed = extensionsDir !== (original.extensionsDir || "");
+            const migrateChecked = (root.querySelector("#sb-migrate-ext-dir") as HTMLInputElement)?.checked !== false;
+            if (changed && migrateChecked && this.extensionsDirMigrator) {
+                const targetLabel = extensionsDir || (this.i18n.extensionsDirDefault || "库内默认目录");
+                const detail = (this.i18n.migrateExtensionsDesc || "将把当前扩展数据移动到：{0}\n并重新加载扩展。确认继续？")
+                    .replace("{0}", targetLabel);
+                confirm(this.i18n.migrateExtensionsTitle || "迁移扩展数据目录", detail, async () => {
+                    try {
+                        const result = await this.extensionsDirMigrator!(extensionsDir);
+                        if (!result?.ok) {
+                            showMessage(
+                                (this.i18n.extensionsDirMoveFailed || "扩展数据迁移失败：{0}")
+                                    .replace("{0}", result?.error || "unknown"),
+                                5000,
+                                "error"
+                            );
+                            return;
+                        }
+                        await doSave(result.moved || 0);
+                    } catch (e: any) {
+                        showMessage(
+                            (this.i18n.extensionsDirMoveFailed || "扩展数据迁移失败：{0}")
+                                .replace("{0}", String(e?.message || e)),
+                            5000,
+                            "error"
+                        );
+                    }
+                });
+                return;
+            }
+            await doSave(0);
         });
 
         root.querySelector("#sb-cancel")!.addEventListener("click", () => {
@@ -309,4 +389,9 @@ export class SettingsDialog {
 
 function escapeAttr(s: string): string {
     return s.replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+/** 只允许绝对路径：Windows 盘符 / UNC，或 POSIX 根路径 */
+function isAbsolutePath(p: string): boolean {
+    return /^[A-Za-z]:[\\/]/.test(p) || p.startsWith("\\\\") || p.startsWith("/");
 }

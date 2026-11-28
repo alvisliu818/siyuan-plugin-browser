@@ -139,6 +139,8 @@ export interface BrowserSettings {
     showDownloadsDock: boolean;
     /** 新标签页扩展（扩展的 chrome_url_overrides.newtab 页作为新页签默认页；空 = 主页） */
     newTabExtId: string;
+    /** 浏览器扩展数据目录（绝对路径；留空 = 库内默认 storage/petal/<plugin>/extensions） */
+    extensionsDir: string;
 }
 
 

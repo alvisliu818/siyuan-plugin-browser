@@ -18,3 +18,36 @@ export function remoteSession(partition: string = BROWSER_PARTITION): any | null
         return null;
     }
 }
+
+/**
+ * 打开系统原生文件夹选择器（Windows 资源管理器 / macOS Finder）。
+ *
+ * 思源渲染进程开启 nodeIntegration 且 contextIsolation 关闭，`@electron/remote`
+ * 可用（同文件里 remoteSession 已依赖这一点）。remote 不可用或对话框报错时抛错，
+ * 交由调用方提示用户手动输入路径；用户取消返回 null。
+ */
+export async function pickFolder(options: { title?: string; defaultPath?: string } = {}): Promise<string | null> {
+    let remote: any = null;
+    try {
+        remote = (window as any).require?.("@electron/remote");
+    } catch {}
+    if (!remote?.dialog?.showOpenDialog) {
+        throw new Error("@electron/remote dialog unavailable");
+    }
+    const opts: any = {
+        title: options.title || "选择文件夹",
+        properties: ["openDirectory", "createDirectory"],
+    };
+    if (options.defaultPath) opts.defaultPath = options.defaultPath;
+    const win = remote.BrowserWindow?.getFocusedWindow?.();
+    let result: any;
+    try {
+        result = win
+            ? await remote.dialog.showOpenDialog(win, opts)
+            : await remote.dialog.showOpenDialog(opts);
+    } catch (e: any) {
+        throw new Error(String(e?.message || e));
+    }
+    if (result?.canceled || !result?.filePaths?.length) return null;
+    return result.filePaths[0];
+}

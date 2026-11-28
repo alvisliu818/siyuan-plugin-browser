@@ -1946,6 +1946,13 @@ export class BrowserTab {
                             const plugin = (window as any).browserPlugin as any;
                             plugin?.extensionHost?.openManager(this.deps.i18n);
                         };
+                        dlg.extensionsDirMigrator = async (target) => {
+                            const plugin = (window as any).browserPlugin as any;
+                            if (!plugin?.extensionHost?.migrateExtensionsDir) {
+                                return { ok: false, error: "extension host unavailable" };
+                            }
+                            return await plugin.extensionHost.migrateExtensionsDir(target);
+                        };
                         dlg.open();
                     } catch (e) {
                         console.error("[browser-plugin] open settings dialog failed:", e);

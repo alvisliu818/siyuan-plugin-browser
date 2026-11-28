@@ -63,6 +63,7 @@ export const DEFAULT_SETTINGS: BrowserSettings = {
     showHistoryDock: true,
     showDownloadsDock: true,
     newTabExtId: "",
+    extensionsDir: "",
 };
 
 /** 历史上限硬上限 */

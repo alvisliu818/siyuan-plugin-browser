@@ -6,6 +6,7 @@ import {
     fetchSyncPost,
     Setting,
     Menu,
+    confirm,
 } from "siyuan";
 import { TAB_TYPE, DOCK_BOOKMARKS, DOCK_HISTORY, DOCK_DOWNLOADS, DEFAULT_SETTINGS, SEARCH_ENGINES } from "./constants";
 import { BookmarksStore } from "./storage/bookmarksStore";
@@ -25,6 +26,7 @@ import { ExtensionHost } from "./extensions/extensionHost";
 import { buildEdgeStoreHelperScript, isEdgeAddonsSiteUrl } from "./extensions/edgeStoreHelper";
 import { getFilenameFromUrl, isUrlExcluded } from "./utils/url";
 import { uid } from "./utils/dom";
+import { pickFolder } from "./utils/electron";
 import { buildAdBlockCss } from "./browser/adblock";
 import { applyProxyToSession } from "./browser/proxy";
 import BUILTIN_ADBLOCK_RULES from "./assets/adblock-rules.txt";
@@ -866,10 +868,12 @@ export default class BrowserPlugin extends Plugin {
         const s = this.settingsStore.get();
         // 用闭包收集输入元素引用，便于 confirmCallback 读取
         const refs: Record<string, HTMLInputElement | HTMLSelectElement> = {};
+        // 扩展数据目录变更时是否搬运已有数据（设置项复选框控制）
+        let migrateExtensionsDir = true;
 
         const setting = new Setting({
             width: "600px",
-            confirmCallback: () => {
+            confirmCallback: async () => {
                 const patch: Partial<BrowserSettings> = {};
                 for (const key in refs) {
                     const el = refs[key];
@@ -881,8 +885,47 @@ export default class BrowserPlugin extends Plugin {
                         (patch as any)[key] = (el as HTMLInputElement | HTMLSelectElement).value.trim();
                     }
                 }
-                this.settingsStore.save(patch);
-                showMessage(this.i18n.save + " ✓", 2000, "info");
+                const extensionsDir = String((patch as any).extensionsDir || "").trim();
+                if (extensionsDir && !isAbsolutePath(extensionsDir)) {
+                    showMessage(this.i18n.extensionsDirInvalid || "扩展数据目录必须是绝对路径。", 4000, "error");
+                    return;
+                }
+                const doSave = (migrated: number) => {
+                    this.settingsStore.save(patch);
+                    const suffix = migrated > 0
+                        ? "（" + (this.i18n.extensionsDirMigrated || "已迁移 {0} 项").replace("{0}", String(migrated)) + "）"
+                        : "";
+                    showMessage(this.i18n.save + " ✓" + suffix, 2000, "info");
+                };
+                if (extensionsDir === (s.extensionsDir || "") || !migrateExtensionsDir) {
+                    doSave(0);
+                    return;
+                }
+                const targetLabel = extensionsDir || (this.i18n.extensionsDirDefault || "库内默认目录");
+                const detail = (this.i18n.migrateExtensionsDesc || "将把当前扩展数据移动到：{0}\n并重新加载扩展。确认继续？")
+                    .replace("{0}", targetLabel);
+                confirm(this.i18n.migrateExtensionsTitle || "迁移扩展数据目录", detail, async () => {
+                    try {
+                        const result = await this.extensionHost.migrateExtensionsDir(extensionsDir);
+                        if (!result?.ok) {
+                            showMessage(
+                                (this.i18n.extensionsDirMoveFailed || "扩展数据迁移失败：{0}")
+                                    .replace("{0}", result?.error || "unknown"),
+                                5000,
+                                "error"
+                            );
+                            return;
+                        }
+                        doSave(result.moved || 0);
+                    } catch (e: any) {
+                        showMessage(
+                            (this.i18n.extensionsDirMoveFailed || "扩展数据迁移失败：{0}")
+                                .replace("{0}", String(e?.message || e)),
+                            5000,
+                            "error"
+                        );
+                    }
+                });
             },
         });
 
@@ -1138,6 +1181,63 @@ export default class BrowserPlugin extends Plugin {
                     this.extensionHost.openManager(this.i18n);
                 });
                 return btn;
+            },
+        });
+
+        // 扩展数据目录（库外）：输入框 + 资源管理器文件夹选择器
+        setting.addItem({
+            title: this.i18n.extensionsDir || "扩展数据目录",
+            direction: "row",
+            description: desc("extensionsDirDesc"),
+            createActionElement: () => {
+                const wrap = document.createElement("div");
+                wrap.style.display = "flex";
+                wrap.style.gap = "6px";
+                wrap.style.alignItems = "center";
+                wrap.style.flex = "1";
+                wrap.style.minWidth = "0";
+                const input = makeInput("extensionsDir", s.extensionsDir || "", {
+                    placeholder: this.i18n.extensionsDirDefault || "留空 = 库内默认目录",
+                });
+                input.style.flex = "1";
+                input.style.minWidth = "0";
+                const pickBtn = document.createElement("button");
+                pickBtn.type = "button";
+                pickBtn.className = "b3-button b3-button--outline";
+                pickBtn.textContent = this.i18n.pickFolder || "选择文件夹...";
+                pickBtn.addEventListener("click", async () => {
+                    try {
+                        const picked = await pickFolder({
+                            title: this.i18n.pickExtensionsDir || "选择扩展数据目录",
+                            defaultPath: input.value.trim() || undefined,
+                        });
+                        if (picked) input.value = picked;
+                    } catch (e: any) {
+                        showMessage(
+                            (this.i18n.pickFolderFailed || "无法打开文件夹选择器，请手动输入绝对路径。") +
+                                " " + String(e?.message || e),
+                            4000,
+                            "error"
+                        );
+                    }
+                });
+                wrap.appendChild(input);
+                wrap.appendChild(pickBtn);
+                return wrap;
+            },
+        });
+
+        setting.addItem({
+            title: this.i18n.migrateExtensionsData || "保存时迁移已有扩展数据",
+            direction: "row",
+            description: desc("extensionsDirDesc"),
+            createActionElement: () => {
+                const cb = document.createElement("input");
+                cb.type = "checkbox";
+                cb.className = "b3-switch";
+                cb.checked = true;
+                cb.addEventListener("change", () => { migrateExtensionsDir = cb.checked; });
+                return cb;
             },
         });
 
@@ -1691,4 +1791,9 @@ export default class BrowserPlugin extends Plugin {
             // 内核不可用时静默忽略
         }
     }
+}
+
+/** 只允许绝对路径：Windows 盘符 / UNC，或 POSIX 根路径 */
+function isAbsolutePath(p: string): boolean {
+    return /^[A-Za-z]:[\\/]/.test(p) || p.startsWith("\\\\") || p.startsWith("/");
 }

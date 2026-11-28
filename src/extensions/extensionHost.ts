@@ -89,6 +89,45 @@ function nodeModules() {
     };
 }
 
+/** 库内默认扩展数据根目录；workspaceDir 不可用时返回空串（由调用方报错） */
+function defaultExtensionsRoot(plugin?: any): string {
+    const { path } = nodeModules();
+    const workspaceDir = (window as any).siyuan?.config?.system?.workspaceDir;
+    if (!workspaceDir) return "";
+    return path.join(
+        workspaceDir,
+        "data",
+        "storage",
+        "petal",
+        plugin?.name || "siyuan-plugin-browser",
+        "extensions"
+    );
+}
+
+/**
+ * 移动文件/目录；跨盘符时 renameSync 抛 EXDEV，退化为复制 + 删除。
+ * 扩展数据可能放到另一个盘，这条兜底是必需的。
+ */
+function moveEntry(fs: any, path: any, src: string, dst: string): void {
+    try {
+        fs.renameSync(src, dst);
+        return;
+    } catch (e: any) {
+        if (e?.code !== "EXDEV") throw e;
+    }
+    if (fs.statSync(src).isDirectory()) {
+        fs.mkdirSync(dst, { recursive: true });
+        for (const name of fs.readdirSync(src)) {
+            moveEntry(fs, path, path.join(src, name), path.join(dst, name));
+        }
+        fs.rmSync(src, { recursive: true, force: true });
+    } else {
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        fs.copyFileSync(src, dst);
+        fs.unlinkSync(src);
+    }
+}
+
 // === Chrome match pattern（https://developer.chrome.com/docs/extensions/develop/concepts/match-patterns）===
 
 export function matchesUrlPattern(pattern: string, rawUrl: string): boolean {
@@ -1983,10 +2022,99 @@ export class ExtensionHost {
         return p;
     }
 
+    /** 当前生效的扩展数据根目录：设置里的库外路径优先，留空则沿用库内默认目录 */
+    private extensionsRoot(): string {
+        const { path } = nodeModules();
+        const settings = this.plugin?.settingsStore?.get?.() || this.plugin?.settings || {};
+        const custom = String(settings.extensionsDir || "").trim();
+        const root = custom ? this.expandPath(custom) : defaultExtensionsRoot(this.plugin);
+        return root ? path.resolve(root) : "";
+    }
+
     /**
-     * 安装 CRX / ZIP 扩展包：解析 CRX 头取出 ZIP，解压到插件存储目录
-     * （{workspace}/data/storage/petal/{plugin}/extensions/）后按目录安装。
-     * 同一源文件重复安装 → 解压到同一目录 → 视为更新。
+     * 把扩展数据从当前根目录迁移到目标目录（设置对话框在保存新路径前调用）。
+     *
+     * - 当前根目录来自尚未写入的旧设置，因此这里读到的是「迁移前」路径；
+     * - 目标目录留空表示迁回库内默认目录；
+     * - 移动整个目录内容（含 download/ 与所有 edge-* 解压目录），重写
+     *   extensions.json 里每条记录的 path，并卸载/重载原生扩展让新路径立即生效；
+     * - 任一步失败会尽力把已移动项搬回原处，设置对话框据此不写入新路径。
+     */
+    async migrateExtensionsDir(targetRaw: string): Promise<{ ok: boolean; error?: string; moved?: number }> {
+        let fs: any;
+        let path: any;
+        try {
+            const mod = nodeModules();
+            fs = mod.fs;
+            path = mod.path;
+            const oldRoot = this.extensionsRoot();
+            if (!oldRoot) return { ok: false, error: "workspaceDir unavailable" };
+            const target = String(targetRaw || "").trim();
+            const targetPath = target ? this.expandPath(target) : defaultExtensionsRoot(this.plugin);
+            if (!targetPath) return { ok: false, error: "target directory unavailable" };
+            const newRoot = path.resolve(targetPath);
+            const same = (a: string, b: string) =>
+                path.resolve(a).replace(/\\/g, "/").toLowerCase() === path.resolve(b).replace(/\\/g, "/").toLowerCase();
+            if (same(oldRoot, newRoot)) return { ok: true, moved: 0 };
+            // 尚未装过扩展：库内目录可能根本不存在，无需迁移
+            if (!fs.existsSync(oldRoot)) return { ok: true, moved: 0 };
+
+            fs.mkdirSync(newRoot, { recursive: true });
+            const entries = fs.readdirSync(oldRoot, { withFileTypes: true }) as Array<{ name: string }>;
+            const existing = new Set<string>(fs.readdirSync(newRoot));
+            const conflict = entries.find((d) => existing.has(d.name));
+            if (conflict) {
+                return { ok: false, error: `目标目录已存在同名项 ${conflict.name}，请先清空或换一个目录` };
+            }
+
+            // 先卸载原生扩展：Windows 下 Chromium 会占用扩展目录里的文件
+            const ses = remoteSession();
+            if (ses?.getAllExtensions && ses.unloadExtension) {
+                for (const x of ses.getAllExtensions()) {
+                    try { ses.unloadExtension(x.id); } catch {}
+                }
+            }
+
+            const movedPairs: Array<[string, string]> = [];
+            try {
+                for (const entry of entries) {
+                    const src = path.join(oldRoot, entry.name);
+                    const dst = path.join(newRoot, entry.name);
+                    moveEntry(fs, path, src, dst);
+                    movedPairs.push([src, dst]);
+                }
+                for (const ext of this.extensions) {
+                    const extPath = path.resolve(ext.path).replace(/\\/g, "/");
+                    const base = path.resolve(oldRoot).replace(/\\/g, "/");
+                    if (extPath === base || extPath.startsWith(base + "/")) {
+                        const rel = path.relative(oldRoot, ext.path);
+                        ext.path = path.join(newRoot, rel).replace(/\\/g, "/");
+                        ext.native = false;
+                        ext.electronId = undefined;
+                        ext.nativeError = undefined;
+                    }
+                }
+                this.fileCache.clear();
+                await this.reconcileNative();
+                await this.persist();
+                return { ok: true, moved: movedPairs.length };
+            } catch (inner: any) {
+                // 部分迁移失败：把已经搬走的内容原位放回，避免设置已改而扩展找不到文件
+                for (const [src, dst] of movedPairs.reverse()) {
+                    try { moveEntry(fs, path, dst, src); } catch {}
+                }
+                await this.reconcileNative().catch(() => {});
+                return { ok: false, error: String(inner?.message || inner) };
+            }
+        } catch (e: any) {
+            return { ok: false, error: String(e?.message || e) };
+        }
+    }
+
+    /**
+     * 安装 CRX / ZIP 扩展包：解析 CRX 头取出 ZIP，解压到扩展数据目录
+     * （默认 {workspace}/data/storage/petal/{plugin}/extensions/，可在设置里改到库外）
+     * 后按目录安装。同一源文件重复安装 → 解压到同一目录 → 视为更新。
      */
     async installFromPackage(rawFile: string): Promise<{ ok: boolean; error?: string; ext?: IInstalledExtension }> {
         const { fs, path } = nodeModules();
@@ -2004,18 +2132,11 @@ export class ExtensionHost {
             const zip = new AdmZip(parsed.zip);
             const baseName =
                 path.basename(file).replace(/\.(crx|zip)$/i, "").replace(/[\\/:*?"<>|]/g, "_").trim() || "extension";
-            const workspaceDir = (window as any).siyuan?.config?.system?.workspaceDir;
-            if (!workspaceDir) {
+            const extensionsRoot = this.extensionsRoot();
+            if (!extensionsRoot) {
                 return { ok: false, error: "workspaceDir unavailable" };
             }
-            const extensionsRoot = path.join(
-                workspaceDir,
-                "data",
-                "storage",
-                "petal",
-                this.plugin?.name || "siyuan-plugin-browser",
-                "extensions"
-            );
+            fs.mkdirSync(extensionsRoot, { recursive: true });
             const targetDir = path.join(extensionsRoot, `${baseName}-${strHash(file)}`);
             fs.rmSync(targetDir, { recursive: true, force: true });
             fs.mkdirSync(targetDir, { recursive: true });
@@ -2059,8 +2180,8 @@ export class ExtensionHost {
     /**
      * 从 Microsoft Edge 加载项商店安装（https://microsoftedge.microsoft.com/addons）。
      * 接受详情页链接或 32 位扩展 ID：下载 CRX 落盘到
-     * {petal}/extensions/download/edge-<id>.crx（路径稳定 → 同一扩展重复安装视为更新），
-     * 再走通用包安装流程解压装入。
+     * {扩展数据目录}/download/edge-<id>.crx（路径稳定 → 同一扩展重复安装视为更新），
+     * 再走通用包安装流程解压装入。扩展数据目录可在设置里改到库外。
      */
     async installFromEdgeAddons(rawInput: string): Promise<{ ok: boolean; error?: string; ext?: IInstalledExtension }> {
         const { fs, path } = nodeModules();
@@ -2075,19 +2196,11 @@ export class ExtensionHost {
             // 失败时经内核 forwardProxy 兜底下载
             const kernelRpc = (this.plugin as any)?.kernel?.rpc?.call;
             const buf = await downloadEdgeCrxWithFallback(id, kernelRpc);
-            const workspaceDir = (window as any).siyuan?.config?.system?.workspaceDir;
-            if (!workspaceDir) {
+            const extensionsRoot = this.extensionsRoot();
+            if (!extensionsRoot) {
                 return { ok: false, error: "workspaceDir unavailable" };
             }
-            const downloadDir = path.join(
-                workspaceDir,
-                "data",
-                "storage",
-                "petal",
-                this.plugin?.name || "siyuan-plugin-browser",
-                "extensions",
-                "download"
-            );
+            const downloadDir = path.join(extensionsRoot, "download");
             fs.mkdirSync(downloadDir, { recursive: true });
             const crxFile = path.join(downloadDir, `edge-${id}.crx`);
             fs.writeFileSync(crxFile, buf);
