@@ -66,6 +66,10 @@
         ".sy-ann-flash{animation:syAnnFlash 0.9s ease-out 2;}",
         ".sy-ann-rect{position:absolute;box-sizing:border-box;border:2px solid rgba(255,170,0,.85);background:rgba(255,213,0,.12);cursor:pointer;z-index:2147483640;border-radius:2px;}",
         ".sy-ann-rect:hover{background:rgba(255,170,0,.2);}",
+        // 「隐藏高亮」：只去颜色/边框，保留 mark 节点与批注小字；html 类保证懒加载新加的高亮也继承
+        "html.sy-ann-hl-hidden mark.sy-ann-hl,html.sy-ann-hl-hidden .sy-ann-hl-off{background:transparent!important;box-shadow:none!important;}",
+        "html.sy-ann-hl-hidden mark.sy-ann-hl:hover{background:transparent!important;}",
+        "html.sy-ann-hl-hidden .sy-ann-rect{display:none!important;}",
         ".sy-ann-capture{position:fixed;left:0;top:0;right:0;bottom:0;z-index:2147483646;cursor:crosshair;background:rgba(0,0,0,.06);}",
         ".sy-ann-capture-box{position:fixed;border:1px dashed #1a73e8;background:rgba(26,115,232,.12);pointer-events:none;}",
         ".sy-ann-capture-tip{position:fixed;left:8px;top:8px;z-index:2147483647;background:#1a73e8;color:#fff;font-size:12px;padding:3px 8px;border-radius:4px;font-family:sans-serif;}",
@@ -216,8 +220,17 @@
     // ===== 悬浮弹窗（鼠标悬浮高亮 → 显示绑定的思源块内容）=====
 
     // Popover API：顶层渲染，免疫页面自身的 transform/层叠/CSS 覆盖（Chromium 114+）
+    //
+    // 显示/隐藏不能只靠内联 style.display：宿主经 insertCSS 注入的
+    // .sy-ann-bubble{display:flex!important}（ANN_CSS）会压过内联 display:none
+    // （author !important > 内联非 important），popover 关闭后 UA 的
+    // [popover]:not(:popover-open){display:none} 同样被它压过 —— 结果 hideBubble()
+    // 只改了属性、气泡一直留在屏幕上（「点 × 关不掉」）。
+    // 因此隐藏时直接把节点从文档摘掉（游离节点任何 CSS 都渲染不出来），
+    // 显示时若已游离则重新挂回 body，再开 popover + 写内联 display。
     function layerShow(el, display) {
         try {
+            if (!el.isConnected) (document.body || document.documentElement).appendChild(el);
             if ("popover" in el && !el.matches(":popover-open")) el.showPopover();
         } catch (e) {}
         el.style.display = display;
@@ -228,6 +241,7 @@
             if ("popover" in el && el.matches(":popover-open")) el.hidePopover();
         } catch (e) {}
         el.style.display = "none";
+        try { if (el.parentNode) el.parentNode.removeChild(el); } catch (e) {}
     }
 
     // 定位坐标走 adoptedStyleSheets（CSSOM）：meta CSP 禁 style 属性的站点，
@@ -644,6 +658,12 @@
         inlineVisible = !!v;
         var inls = document.querySelectorAll(".sy-ann-inline");
         for (var i = 0; i < inls.length; i++) inls[i].style.display = inlineVisible ? "" : "none";
+    };
+
+    // 标注菜单「隐藏/显示高亮」：只改 html 类，锚点与批注内容不动
+    window.__syAnnSetHlVisible = function (v) {
+        var d = document.documentElement;
+        if (d) d.classList.toggle("sy-ann-hl-hidden", !v);
     };
 
     // 设置开关：显示/隐藏选区气泡「取消高亮/小字」按钮

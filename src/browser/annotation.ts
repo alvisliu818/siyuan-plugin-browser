@@ -81,6 +81,8 @@ const ANN_CSS = `
 .sy-ann-hl{position:relative;background:rgba(255,213,0,.4)!important;border-radius:2px;cursor:pointer;box-decoration-break:clone;-webkit-box-decoration-break:clone;}
 .sy-ann-hl:hover{background:rgba(255,170,0,.6)!important;}
 .sy-ann-hl-off{position:relative;background:transparent!important;color:inherit;border-radius:0;}
+/* 气泡 display 带 !important 会压过页内内联 display:none 和 UA 的 [popover]:not(:popover-open){display:none}，
+   所以页内 hideBubble()/layerHide() 不能靠改 display，而是直接把节点摘出文档（见 annotationScript.js）。 */
 .sy-ann-bubble{position:fixed!important;z-index:2147483645!important;display:flex!important;align-items:center;gap:2px;box-sizing:border-box;max-width:calc(100vw - 16px);padding:5px 6px;background:#fff!important;color:#1f2937;border:1px solid rgba(15,23,42,.12);border-radius:10px;box-shadow:0 8px 24px rgba(15,23,42,.16),0 1px 3px rgba(15,23,42,.08);font:12px/1.4 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;white-space:nowrap;margin:0!important;right:auto!important;bottom:auto!important;}
 .sy-ann-bubble *{box-sizing:border-box;}
 .sy-ann-bubble button{border:0;background:transparent;color:#374151;cursor:pointer;font:inherit;line-height:1;height:26px;padding:0 8px;border-radius:6px;white-space:nowrap;transition:background .12s ease,color .12s ease;}
@@ -405,6 +407,22 @@ export class AnnotationController {
         const v = show === undefined ? !!this.getSettings().showAnnInline : !!show;
         for (const wv of this.webviews.values()) {
             wv.executeJavaScript("window.__syAnnSetInlineVisible && window.__syAnnSetInlineVisible(" + JSON.stringify(v) + ");").catch(() => {});
+        }
+    }
+
+    /**
+     * 隐藏/显示当前页全部标注高亮（仅显示层，不改锚点属性、不删标注文档）。
+     * 页面脚本用 html.sy-ann-hl-hidden 兜住动态新增的高亮；框选矩形一并隐藏。
+     */
+    async toggleHighlights(webview: IWebviewTag, show?: boolean): Promise<boolean> {
+        const expr = show === undefined
+            ? "(function(){var d=document.documentElement;return !!(d&&d.classList.toggle('sy-ann-hl-hidden'));})()"
+            : "(function(){var d=document.documentElement;if(d)d.classList.toggle('sy-ann-hl-hidden',!" + JSON.stringify(!!show) + ");return !!" + JSON.stringify(!show) + ";})()";
+        try {
+            return !!(await webview.executeJavaScript(expr));
+        } catch (e) {
+            console.warn("[browser-plugin] toggleHighlights failed:", e);
+            return false;
         }
     }
 
