@@ -6,6 +6,7 @@ import { disposeCsRuntime, ensureCsRuntime, initCsRuntime, seedExtensionKernelSe
 import { remoteSession } from "../utils/electron";
 import { UserscriptInjector } from "./userscriptInjector";
 import { loadRuntimeJson, saveRuntimeJson } from "../storage/runtimeStore";
+import { extractCrx3PublicKey, extensionIdFromPublicKey, injectManifestKey } from "./crxKey";
 
 /**
  * Chrome 扩展支持（模拟扩展宿主）。
@@ -85,6 +86,7 @@ function nodeModules() {
         fs: req("fs") as typeof import("fs"),
         path: req("path") as typeof import("path"),
         os: req("os") as typeof import("os"),
+        crypto: req("crypto") as typeof import("crypto"),
         ipcRenderer: req("electron")?.ipcRenderer,
     };
 }
@@ -243,10 +245,10 @@ export class ExtensionHost {
         }
         this.backfillManifestExtras();
         // 库外目录设置：确保逻辑路径是 junction，并修复旧版迁移改掉的 ext.path（保住扩展 ID / 暴力猴脚本）
-        this.ensureExternalLayout();
-        if (this.repairPathsFromExternal()) {
-            // 旧版迁移把扩展加载到了库外路径；新路径（junction）会给回原扩展 ID，
-            // 必须先卸掉旧副本，否则同一扩展两份实例并存。
+        const legacyTarget = this.removeLegacyJunction();
+        if (this.ensureManifestKeys(legacyTarget || undefined)) {
+            // manifest.key 变了 → 原生加载会产生新的（正确的商店）ID；
+            // 先卸掉旧实例，避免同一扩展两份并存。
             const ses = remoteSession();
             if (ses?.getAllExtensions && ses.unloadExtension) {
                 for (const x of ses.getAllExtensions()) {
@@ -2044,118 +2046,117 @@ export class ExtensionHost {
         return p;
     }
 
-    /**
-     * 扩展的「逻辑根目录」始终是库内默认路径。
-     *
-     * 设置库外目录时会在该路径上建 junction 指向库外真实目录：数据物理上在库外，
-     * 但 ext.path 永远不变 —— Chromium 对未打包扩展的 ID 由路径派生，路径一变
-     * 扩展 ID 就变，暴力猴等存在扩展 origin 下的脚本会全部"消失"。
-     */
+    /** 当前生效的扩展数据根目录：设置里的库外路径优先，留空则沿用库内默认目录 */
     private extensionsRoot(): string {
-        const root = defaultExtensionsRoot(this.plugin);
-        return root ? pathResolve(root) : "";
-    }
-
-    /** 设置里配置的库外真实目录；未配置返回空串 */
-    private currentExternalRoot(): string {
+        const { path } = nodeModules();
         const settings = this.plugin?.settingsStore?.get?.() || this.plugin?.settings || {};
         const custom = String(settings.extensionsDir || "").trim();
-        return custom ? pathResolve(this.expandPath(custom)) : "";
+        const root = custom ? this.expandPath(custom) : defaultExtensionsRoot(this.plugin);
+        return root ? path.resolve(root) : "";
     }
 
-    private isLink(p: string): boolean {
-        const { fs } = nodeModules();
-        try { return !!fs.lstatSync(p).isSymbolicLink(); } catch { return false; }
+    /**
+     * 清理早期 junction 方案的残留：拆掉库内默认路径上的 junction，
+     * 把 ext.path 改回库外真实目录；返回该真实目录供后续补 key 使用。
+     */
+    private removeLegacyJunction(): string {
+        const { fs, path } = nodeModules();
+        const logical = defaultExtensionsRoot(this.plugin);
+        if (!logical) return "";
+        try {
+            if (!fs.lstatSync(logical).isSymbolicLink()) return "";
+            const target = path.resolve(fs.readlinkSync(logical));
+            fs.unlinkSync(logical);
+            let changed = false;
+            const base = logical.replace(/\\/g, "/");
+            for (const ext of this.extensions) {
+                const p = String(ext.path || "").replace(/\\/g, "/");
+                if (p === base || p.startsWith(base + "/")) {
+                    ext.path = path.join(target, path.relative(logical, ext.path)).replace(/\\/g, "/");
+                    ext.native = false;
+                    ext.electronId = undefined;
+                    ext.nativeError = undefined;
+                    changed = true;
+                }
+            }
+            if (changed) void this.persist();
+            return target;
+        } catch {
+            return "";
+        }
     }
 
-    /** 兼容旧版迁移：把 ext.path 从库外真实路径改回逻辑路径，恢复原扩展 ID */
-    private repairPathsFromExternal(): boolean {
+    /** 从扩展记录里找出对应的 Edge 商店 ID（安装时记录，或从 edge-<id>-<hash> 目录名提取） */
+    private crxIdForExtension(ext: IInstalledExtension): string {
         const { path } = nodeModules();
-        const external = this.currentExternalRoot();
-        const logical = this.extensionsRoot();
-        if (!external || !logical || samePath(external, logical) || !this.isLink(logical)) return false;
+        if (ext.edgeId && /^[a-p]{32}$/i.test(ext.edgeId)) return ext.edgeId.toLowerCase();
+        const m = path.basename(String(ext.path || "")).match(/^edge-([a-p]{32})(?:-|$)/i);
+        return m ? m[1].toLowerCase() : "";
+    }
+
+    /**
+     * 从 CRX3 头提取商店公钥写进 manifest.key：ID 从此由公钥派生，
+     * 与扩展目录路径无关，且就是原商店 ID（暴力猴脚本因此不丢）。
+     * download/ 里保留了每个 Edge 安装的原始 CRX，可用于补救旧安装。
+     */
+    private ensureManifestKeys(rootOverride?: string): boolean {
+        const { fs, path, crypto } = nodeModules();
+        const root = rootOverride || this.extensionsRoot();
+        if (!root) return false;
+        const downloadDir = path.join(root, "download");
         let changed = false;
-        const base = external.replace(/\\/g, "/");
         for (const ext of this.extensions) {
-            const p = String(ext.path || "").replace(/\\/g, "/");
-            if (p === base || p.startsWith(base + "/")) {
-                ext.path = path.join(logical, path.relative(external, ext.path)).replace(/\\/g, "/");
-                ext.native = false;
-                ext.electronId = undefined;
-                ext.nativeError = undefined;
+            const id = this.crxIdForExtension(ext);
+            if (!id) continue;
+            let buf: Buffer;
+            try {
+                const crx = path.join(downloadDir, `edge-${id}.crx`);
+                if (!fs.existsSync(crx)) continue;
+                buf = fs.readFileSync(crx);
+            } catch { continue; }
+            const pub = extractCrx3PublicKey(buf);
+            if (!pub) continue;
+            const key = pub.toString("base64");
+            const storeId = extensionIdFromPublicKey(pub, crypto);
+            if (injectManifestKey(fs, path, ext.path, key)) {
+                console.log("[browser-plugin] pinned extension ID via manifest.key:", storeId, ext.name || ext.path);
                 changed = true;
             }
         }
-        if (changed) void this.persist();
         return changed;
-    }
-
-    /** 设置库外目录时，把逻辑根目录变成指向它的 junction；已就绪返回 true */
-    private ensureExternalLayout(): boolean {
-        const { fs } = nodeModules();
-        const logical = this.extensionsRoot();
-        const external = this.currentExternalRoot();
-        if (!logical || !external || samePath(external, logical)) return true;
-        try {
-            if (!fs.existsSync(external)) fs.mkdirSync(external, { recursive: true });
-            if (this.isLink(logical)) {
-                return samePath(pathResolve(fs.readlinkSync(logical)), external);
-            }
-            if (fs.existsSync(logical)) {
-                const left = fs.readdirSync(logical);
-                if (left.length > 0) {
-                    console.warn("[browser-plugin] 库内扩展目录非空，未自动建 junction（请先在设置里迁移）:", logical);
-                    return false;
-                }
-                fs.rmdirSync(logical);
-            }
-            try { fs.symlinkSync(external, logical, "junction"); }
-            catch { fs.symlinkSync(external, logical, "dir"); }
-            return true;
-        } catch (e) {
-            console.warn("[browser-plugin] ensureExternalLayout failed:", e);
-            return false;
-        }
     }
 
     /**
      * 把扩展数据迁移到新的库外目录（或从库外迁回库内）。
      *
-     * 关键：逻辑根目录（库内默认路径）上始终保留 junction 指向库外真实目录，
-     * ext.path 不改成库外路径 —— 否则未打包扩展的 Chromium ID 会变，
-     * 暴力猴等扩展存在旧 origin 下的脚本会丢失。
+     * 路径会改，但每个商店扩展的 manifest.key 来自原始 CRX 公钥，
+     * Chromium ID 按公钥派生而非路径 —— 原商店 ID 与脚本数据都不变。
      */
     async migrateExtensionsDir(targetRaw: string): Promise<{ ok: boolean; error?: string; moved?: number }> {
-        const { fs, path } = nodeModules();
+        let fs: any;
+        let path: any;
         try {
-            const logical = this.extensionsRoot();
-            if (!logical) return { ok: false, error: "workspaceDir unavailable" };
-            const oldExternal = this.currentExternalRoot();
+            const mod = nodeModules();
+            fs = mod.fs;
+            path = mod.path;
+            const oldRoot = this.extensionsRoot();
+            if (!oldRoot) return { ok: false, error: "workspaceDir unavailable" };
             const target = String(targetRaw || "").trim();
-            if (!target && !oldExternal) return { ok: true, moved: 0 };
-            const newExternal = target ? pathResolve(this.expandPath(target)) : "";
-            if (target && samePath(newExternal, logical)) {
-                return { ok: false, error: "库外目录不能等于库内默认目录；如需迁回请清空输入框" };
-            }
-            if (target && samePath(newExternal, oldExternal)) return { ok: true, moved: 0 };
+            const targetPath = target ? this.expandPath(target) : defaultExtensionsRoot(this.plugin);
+            if (!targetPath) return { ok: false, error: "target directory unavailable" };
+            const newRoot = path.resolve(targetPath);
+            if (samePath(oldRoot, newRoot)) return { ok: true, moved: 0 };
+            if (!fs.existsSync(oldRoot)) return { ok: true, moved: 0 };
 
-            const source = oldExternal || logical;
-            const dest = target ? newExternal : logical;
-            const reversing = !target && this.isLink(logical) && samePath(pathResolve(fs.readlinkSync(logical)), oldExternal);
-
-            let entries: Array<{ name: string }> = [];
-            if (fs.existsSync(source)) {
-                entries = fs.readdirSync(source, { withFileTypes: true }) as Array<{ name: string }>;
-            }
-            if (!reversing && fs.existsSync(dest)) {
-                const existing = new Set<string>(fs.readdirSync(dest));
-                const conflict = entries.find((d) => existing.has(d.name));
-                if (conflict) {
-                    return { ok: false, error: `目标目录已存在同名项 ${conflict.name}，请先清空或换一个目录` };
-                }
+            fs.mkdirSync(newRoot, { recursive: true });
+            const entries = fs.readdirSync(oldRoot, { withFileTypes: true }) as Array<{ name: string }>;
+            const existing = new Set<string>(fs.readdirSync(newRoot));
+            const conflict = entries.find((d) => existing.has(d.name));
+            if (conflict) {
+                return { ok: false, error: `目标目录已存在同名项 ${conflict.name}，请先清空或换一个目录` };
             }
 
-            // Windows 下 Chromium 会占用扩展目录文件：先全部卸载，结束后再按原路径重载
+            // Windows 下 Chromium 会占用扩展目录文件：先全部卸载，结束后再从新路径重载
             const ses = remoteSession();
             if (ses?.getAllExtensions && ses.unloadExtension) {
                 for (const x of ses.getAllExtensions()) {
@@ -2164,61 +2165,32 @@ export class ExtensionHost {
             }
 
             const movedPairs: Array<[string, string]> = [];
-            let junctionRemoved = false;
             try {
-                // 迁回库内：先拆掉 junction，再把它指向的库外内容搬回真实目录
-                if (reversing) {
-                    fs.unlinkSync(logical);
-                    junctionRemoved = true;
-                    fs.mkdirSync(dest, { recursive: true });
-                }
-                if (!samePath(source, dest)) {
-                    fs.mkdirSync(dest, { recursive: true });
-                    for (const entry of entries) {
-                        const src = path.join(source, entry.name);
-                        const dst = path.join(dest, entry.name);
-                        moveEntry(fs, path, src, dst);
-                        movedPairs.push([src, dst]);
-                    }
-                }
-                // 首次迁移：库内真实目录已搬空，删掉再建 junction；换目录：旧 junction 重建
-                if (target) {
-                    if (this.isLink(logical)) {
-                        fs.unlinkSync(logical);
-                        junctionRemoved = true;
-                    } else if (fs.existsSync(logical) && fs.readdirSync(logical).length === 0) {
-                        fs.rmdirSync(logical);
-                    }
-                    try { fs.symlinkSync(newExternal, logical, "junction"); }
-                    catch { fs.symlinkSync(newExternal, logical, "dir"); }
-                }
-                // 兼容旧版：把指向库外真实路径的 ext.path 改回逻辑路径，恢复原扩展 ID
-                if (oldExternal && !samePath(oldExternal, logical)) {
-                    const base = oldExternal.replace(/\\/g, "/");
-                    for (const ext of this.extensions) {
-                        const p = String(ext.path || "").replace(/\\/g, "/");
-                        if (p === base || p.startsWith(base + "/")) {
-                            ext.path = path.join(logical, path.relative(oldExternal, ext.path)).replace(/\\/g, "/");
-                        }
-                    }
+                for (const entry of entries) {
+                    const src = path.join(oldRoot, entry.name);
+                    const dst = path.join(newRoot, entry.name);
+                    moveEntry(fs, path, src, dst);
+                    movedPairs.push([src, dst]);
                 }
                 for (const ext of this.extensions) {
-                    if (ext.native || ext.electronId) {
+                    const p = String(ext.path || "").replace(/\\/g, "/");
+                    const base = oldRoot.replace(/\\/g, "/");
+                    if (p === base || p.startsWith(base + "/")) {
+                        ext.path = path.join(newRoot, path.relative(oldRoot, ext.path)).replace(/\\/g, "/");
                         ext.native = false;
                         ext.electronId = undefined;
                         ext.nativeError = undefined;
                     }
                 }
                 this.fileCache.clear();
+                // 设置尚未写入，extensionsRoot() 仍是旧目录，这里显式传入新目录
+                this.ensureManifestKeys(newRoot);
                 await this.reconcileNative();
                 await this.persist();
                 return { ok: true, moved: movedPairs.length };
             } catch (inner: any) {
                 for (const [src, dst] of movedPairs.reverse()) {
                     try { moveEntry(fs, path, dst, src); } catch {}
-                }
-                if (junctionRemoved && !this.isLink(logical) && !fs.existsSync(logical)) {
-                    try { fs.mkdirSync(logical, { recursive: true }); } catch {}
                 }
                 await this.reconcileNative().catch(() => {});
                 return { ok: false, error: String(inner?.message || inner) };
@@ -2240,7 +2212,8 @@ export class ExtensionHost {
             if (!fs.existsSync(file) || !fs.statSync(file).isFile()) {
                 return { ok: false, error: "file not found: " + file };
             }
-            const parsed = parseExtensionPackage(fs.readFileSync(file));
+            const rawBuf = fs.readFileSync(file);
+            const parsed = parseExtensionPackage(rawBuf);
             if (!parsed.ok || !parsed.zip) {
                 return { ok: false, error: parsed.error };
             }
@@ -2272,6 +2245,9 @@ export class ExtensionHost {
                     return { ok: false, error: "manifest.json not found in package: " + path.basename(file) };
                 }
             }
+            // CRX3 里带商店公钥：写进 manifest.key，扩展 ID 以后不随目录位置改变
+            const pub = extractCrx3PublicKey(rawBuf);
+            if (pub) injectManifestKey(fs, path, installDir, pub.toString("base64"));
             return await this.installFromPath(installDir);
         } catch (e: any) {
             return { ok: false, error: String(e?.message || e) };
