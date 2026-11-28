@@ -2,6 +2,41 @@ import { Menu } from "siyuan";
 import type { IContextMenuParams, IWebviewTag } from "../types";
 import { copyText } from "../utils/dom";
 
+/**
+ * 浏览器插件菜单单例。
+ *
+ * webview 是独立 document：在里面右键时宿主 document 收不到 contextmenu，
+ * SiYuan Menu 自带的「点外部关闭」因此失效，旧菜单会叠在新菜单后面。
+ * 这里统一登记菜单，并在宿主右键 / webview context-menu 时显式 close。
+ */
+let activeMenu: Menu | null = null;
+
+export function closeActiveBrowserMenu(): void {
+    const m = activeMenu;
+    activeMenu = null;
+    if (!m) return;
+    try { m.close(); } catch {}
+}
+
+export function trackBrowserMenu(menu: Menu): void {
+    closeActiveBrowserMenu();
+    activeMenu = menu;
+}
+
+// 不用 window 全局标志：插件 reload 时 window 不重建，全局标志会让新模块
+// 拿不到事件监听；重复绑定只会多关一次已经关闭的旧菜单，无副作用。
+if (typeof document !== "undefined") {
+    // 右键点在 webview/宿主任意位置都先关掉本插件上一个菜单
+    document.addEventListener("contextmenu", () => closeActiveBrowserMenu(), true);
+    // 左键点菜单外也兜底（SiYuan 自己有关闭逻辑，这里只处理本插件登记的菜单）
+    document.addEventListener("pointerdown", (e) => {
+        const m = activeMenu;
+        if (!m) return;
+        const target = e.target as Node | null;
+        if (target && m.element && !m.element.contains(target)) closeActiveBrowserMenu();
+    }, true);
+}
+
 /** 扩展（如 SiYuan Clip）经 SW 注册的 contextMenus 项，宿主右键菜单代为展示 */
 export interface IExtensionMenuItem {
     /** contextMenus.create 的 id */
@@ -36,6 +71,7 @@ export function showWebViewContextMenu(
 ): void {
     const menu = new Menu("sy-browser-ctx-menu");
     if (!menu) return;
+    trackBrowserMenu(menu);
 
     // 后退/前进/刷新
     menu.addItem({

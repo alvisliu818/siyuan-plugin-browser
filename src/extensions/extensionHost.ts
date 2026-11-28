@@ -89,6 +89,16 @@ function nodeModules() {
     };
 }
 
+function pathResolve(p: string): string {
+    const { path } = nodeModules();
+    return path.resolve(p);
+}
+
+/** Windows 路径大小写/斜杠不敏感的路径比较 */
+function samePath(a: string, b: string): boolean {
+    return pathResolve(a).replace(/\\/g, "/").toLowerCase() === pathResolve(b).replace(/\\/g, "/").toLowerCase();
+}
+
 /** 库内默认扩展数据根目录；workspaceDir 不可用时返回空串（由调用方报错） */
 function defaultExtensionsRoot(plugin?: any): string {
     const { path } = nodeModules();
@@ -232,6 +242,18 @@ export class ExtensionHost {
             this.extensions = [];
         }
         this.backfillManifestExtras();
+        // 库外目录设置：确保逻辑路径是 junction，并修复旧版迁移改掉的 ext.path（保住扩展 ID / 暴力猴脚本）
+        this.ensureExternalLayout();
+        if (this.repairPathsFromExternal()) {
+            // 旧版迁移把扩展加载到了库外路径；新路径（junction）会给回原扩展 ID，
+            // 必须先卸掉旧副本，否则同一扩展两份实例并存。
+            const ses = remoteSession();
+            if (ses?.getAllExtensions && ses.unloadExtension) {
+                for (const x of ses.getAllExtensions()) {
+                    try { ses.unloadExtension(x.id); } catch {}
+                }
+            }
+        }
         await this.backfillI18nNames();
         await this.injectBackgroundShims();
         await this.neutralizeNativeContentScripts();
@@ -2022,52 +2044,118 @@ export class ExtensionHost {
         return p;
     }
 
-    /** 当前生效的扩展数据根目录：设置里的库外路径优先，留空则沿用库内默认目录 */
+    /**
+     * 扩展的「逻辑根目录」始终是库内默认路径。
+     *
+     * 设置库外目录时会在该路径上建 junction 指向库外真实目录：数据物理上在库外，
+     * 但 ext.path 永远不变 —— Chromium 对未打包扩展的 ID 由路径派生，路径一变
+     * 扩展 ID 就变，暴力猴等存在扩展 origin 下的脚本会全部"消失"。
+     */
     private extensionsRoot(): string {
-        const { path } = nodeModules();
+        const root = defaultExtensionsRoot(this.plugin);
+        return root ? pathResolve(root) : "";
+    }
+
+    /** 设置里配置的库外真实目录；未配置返回空串 */
+    private currentExternalRoot(): string {
         const settings = this.plugin?.settingsStore?.get?.() || this.plugin?.settings || {};
         const custom = String(settings.extensionsDir || "").trim();
-        const root = custom ? this.expandPath(custom) : defaultExtensionsRoot(this.plugin);
-        return root ? path.resolve(root) : "";
+        return custom ? pathResolve(this.expandPath(custom)) : "";
+    }
+
+    private isLink(p: string): boolean {
+        const { fs } = nodeModules();
+        try { return !!fs.lstatSync(p).isSymbolicLink(); } catch { return false; }
+    }
+
+    /** 兼容旧版迁移：把 ext.path 从库外真实路径改回逻辑路径，恢复原扩展 ID */
+    private repairPathsFromExternal(): boolean {
+        const { path } = nodeModules();
+        const external = this.currentExternalRoot();
+        const logical = this.extensionsRoot();
+        if (!external || !logical || samePath(external, logical) || !this.isLink(logical)) return false;
+        let changed = false;
+        const base = external.replace(/\\/g, "/");
+        for (const ext of this.extensions) {
+            const p = String(ext.path || "").replace(/\\/g, "/");
+            if (p === base || p.startsWith(base + "/")) {
+                ext.path = path.join(logical, path.relative(external, ext.path)).replace(/\\/g, "/");
+                ext.native = false;
+                ext.electronId = undefined;
+                ext.nativeError = undefined;
+                changed = true;
+            }
+        }
+        if (changed) void this.persist();
+        return changed;
+    }
+
+    /** 设置库外目录时，把逻辑根目录变成指向它的 junction；已就绪返回 true */
+    private ensureExternalLayout(): boolean {
+        const { fs } = nodeModules();
+        const logical = this.extensionsRoot();
+        const external = this.currentExternalRoot();
+        if (!logical || !external || samePath(external, logical)) return true;
+        try {
+            if (!fs.existsSync(external)) fs.mkdirSync(external, { recursive: true });
+            if (this.isLink(logical)) {
+                return samePath(pathResolve(fs.readlinkSync(logical)), external);
+            }
+            if (fs.existsSync(logical)) {
+                const left = fs.readdirSync(logical);
+                if (left.length > 0) {
+                    console.warn("[browser-plugin] 库内扩展目录非空，未自动建 junction（请先在设置里迁移）:", logical);
+                    return false;
+                }
+                fs.rmdirSync(logical);
+            }
+            try { fs.symlinkSync(external, logical, "junction"); }
+            catch { fs.symlinkSync(external, logical, "dir"); }
+            return true;
+        } catch (e) {
+            console.warn("[browser-plugin] ensureExternalLayout failed:", e);
+            return false;
+        }
     }
 
     /**
-     * 把扩展数据从当前根目录迁移到目标目录（设置对话框在保存新路径前调用）。
+     * 把扩展数据迁移到新的库外目录（或从库外迁回库内）。
      *
-     * - 当前根目录来自尚未写入的旧设置，因此这里读到的是「迁移前」路径；
-     * - 目标目录留空表示迁回库内默认目录；
-     * - 移动整个目录内容（含 download/ 与所有 edge-* 解压目录），重写
-     *   extensions.json 里每条记录的 path，并卸载/重载原生扩展让新路径立即生效；
-     * - 任一步失败会尽力把已移动项搬回原处，设置对话框据此不写入新路径。
+     * 关键：逻辑根目录（库内默认路径）上始终保留 junction 指向库外真实目录，
+     * ext.path 不改成库外路径 —— 否则未打包扩展的 Chromium ID 会变，
+     * 暴力猴等扩展存在旧 origin 下的脚本会丢失。
      */
     async migrateExtensionsDir(targetRaw: string): Promise<{ ok: boolean; error?: string; moved?: number }> {
-        let fs: any;
-        let path: any;
+        const { fs, path } = nodeModules();
         try {
-            const mod = nodeModules();
-            fs = mod.fs;
-            path = mod.path;
-            const oldRoot = this.extensionsRoot();
-            if (!oldRoot) return { ok: false, error: "workspaceDir unavailable" };
+            const logical = this.extensionsRoot();
+            if (!logical) return { ok: false, error: "workspaceDir unavailable" };
+            const oldExternal = this.currentExternalRoot();
             const target = String(targetRaw || "").trim();
-            const targetPath = target ? this.expandPath(target) : defaultExtensionsRoot(this.plugin);
-            if (!targetPath) return { ok: false, error: "target directory unavailable" };
-            const newRoot = path.resolve(targetPath);
-            const same = (a: string, b: string) =>
-                path.resolve(a).replace(/\\/g, "/").toLowerCase() === path.resolve(b).replace(/\\/g, "/").toLowerCase();
-            if (same(oldRoot, newRoot)) return { ok: true, moved: 0 };
-            // 尚未装过扩展：库内目录可能根本不存在，无需迁移
-            if (!fs.existsSync(oldRoot)) return { ok: true, moved: 0 };
+            if (!target && !oldExternal) return { ok: true, moved: 0 };
+            const newExternal = target ? pathResolve(this.expandPath(target)) : "";
+            if (target && samePath(newExternal, logical)) {
+                return { ok: false, error: "库外目录不能等于库内默认目录；如需迁回请清空输入框" };
+            }
+            if (target && samePath(newExternal, oldExternal)) return { ok: true, moved: 0 };
 
-            fs.mkdirSync(newRoot, { recursive: true });
-            const entries = fs.readdirSync(oldRoot, { withFileTypes: true }) as Array<{ name: string }>;
-            const existing = new Set<string>(fs.readdirSync(newRoot));
-            const conflict = entries.find((d) => existing.has(d.name));
-            if (conflict) {
-                return { ok: false, error: `目标目录已存在同名项 ${conflict.name}，请先清空或换一个目录` };
+            const source = oldExternal || logical;
+            const dest = target ? newExternal : logical;
+            const reversing = !target && this.isLink(logical) && samePath(pathResolve(fs.readlinkSync(logical)), oldExternal);
+
+            let entries: Array<{ name: string }> = [];
+            if (fs.existsSync(source)) {
+                entries = fs.readdirSync(source, { withFileTypes: true }) as Array<{ name: string }>;
+            }
+            if (!reversing && fs.existsSync(dest)) {
+                const existing = new Set<string>(fs.readdirSync(dest));
+                const conflict = entries.find((d) => existing.has(d.name));
+                if (conflict) {
+                    return { ok: false, error: `目标目录已存在同名项 ${conflict.name}，请先清空或换一个目录` };
+                }
             }
 
-            // 先卸载原生扩展：Windows 下 Chromium 会占用扩展目录里的文件
+            // Windows 下 Chromium 会占用扩展目录文件：先全部卸载，结束后再按原路径重载
             const ses = remoteSession();
             if (ses?.getAllExtensions && ses.unloadExtension) {
                 for (const x of ses.getAllExtensions()) {
@@ -2076,19 +2164,46 @@ export class ExtensionHost {
             }
 
             const movedPairs: Array<[string, string]> = [];
+            let junctionRemoved = false;
             try {
-                for (const entry of entries) {
-                    const src = path.join(oldRoot, entry.name);
-                    const dst = path.join(newRoot, entry.name);
-                    moveEntry(fs, path, src, dst);
-                    movedPairs.push([src, dst]);
+                // 迁回库内：先拆掉 junction，再把它指向的库外内容搬回真实目录
+                if (reversing) {
+                    fs.unlinkSync(logical);
+                    junctionRemoved = true;
+                    fs.mkdirSync(dest, { recursive: true });
+                }
+                if (!samePath(source, dest)) {
+                    fs.mkdirSync(dest, { recursive: true });
+                    for (const entry of entries) {
+                        const src = path.join(source, entry.name);
+                        const dst = path.join(dest, entry.name);
+                        moveEntry(fs, path, src, dst);
+                        movedPairs.push([src, dst]);
+                    }
+                }
+                // 首次迁移：库内真实目录已搬空，删掉再建 junction；换目录：旧 junction 重建
+                if (target) {
+                    if (this.isLink(logical)) {
+                        fs.unlinkSync(logical);
+                        junctionRemoved = true;
+                    } else if (fs.existsSync(logical) && fs.readdirSync(logical).length === 0) {
+                        fs.rmdirSync(logical);
+                    }
+                    try { fs.symlinkSync(newExternal, logical, "junction"); }
+                    catch { fs.symlinkSync(newExternal, logical, "dir"); }
+                }
+                // 兼容旧版：把指向库外真实路径的 ext.path 改回逻辑路径，恢复原扩展 ID
+                if (oldExternal && !samePath(oldExternal, logical)) {
+                    const base = oldExternal.replace(/\\/g, "/");
+                    for (const ext of this.extensions) {
+                        const p = String(ext.path || "").replace(/\\/g, "/");
+                        if (p === base || p.startsWith(base + "/")) {
+                            ext.path = path.join(logical, path.relative(oldExternal, ext.path)).replace(/\\/g, "/");
+                        }
+                    }
                 }
                 for (const ext of this.extensions) {
-                    const extPath = path.resolve(ext.path).replace(/\\/g, "/");
-                    const base = path.resolve(oldRoot).replace(/\\/g, "/");
-                    if (extPath === base || extPath.startsWith(base + "/")) {
-                        const rel = path.relative(oldRoot, ext.path);
-                        ext.path = path.join(newRoot, rel).replace(/\\/g, "/");
+                    if (ext.native || ext.electronId) {
                         ext.native = false;
                         ext.electronId = undefined;
                         ext.nativeError = undefined;
@@ -2099,9 +2214,11 @@ export class ExtensionHost {
                 await this.persist();
                 return { ok: true, moved: movedPairs.length };
             } catch (inner: any) {
-                // 部分迁移失败：把已经搬走的内容原位放回，避免设置已改而扩展找不到文件
                 for (const [src, dst] of movedPairs.reverse()) {
                     try { moveEntry(fs, path, dst, src); } catch {}
+                }
+                if (junctionRemoved && !this.isLink(logical) && !fs.existsSync(logical)) {
+                    try { fs.mkdirSync(logical, { recursive: true }); } catch {}
                 }
                 await this.reconcileNative().catch(() => {});
                 return { ok: false, error: String(inner?.message || inner) };

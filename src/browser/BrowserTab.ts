@@ -21,6 +21,7 @@ import { dnrBlocker } from "./dnrEngine";
 import { evalInExtensionWorld } from "../extensions/sw-bridge";
 import { beginPopupWorld, evalPopupJs, evalInExtensionWorldBridge, feedTabEventForPopup, evalInSwByElectronId, precacheSetPopupForPopup } from "../extensions/cs-runtime";
 import type { IExtensionMenuItem } from "./contextMenu";
+import { closeActiveBrowserMenu, trackBrowserMenu } from "./contextMenu";
 import {registerWebRequestHandler, unregisterWebRequestHandlers, type IWebRequestHandler} from "../utils/disposal";
 
 /** 脚本源安装失败提示去重：布局恢复常一次拉起多个残留 .user.js 页签，
@@ -1861,8 +1862,15 @@ export class BrowserTab {
                 "(function(){var s=window.getSelection();return s&&!s.isCollapsed?s.toString().replace(/\\s+/g,' ').trim():'';})()"
             ) || "");
         } catch {}
+        let hlHidden = false;
+        try {
+            hlHidden = !!(await this.webview.executeJavaScript(
+                "!!(document.documentElement && document.documentElement.classList.contains('sy-ann-hl-hidden'))"
+            ));
+        } catch {}
         const menu = new Menu("sy-browser-ann-menu");
         if (!menu) return;
+        trackBrowserMenu(menu);
         if (selText) {
             menu.addItem({
                 id: "annotateSelection",
@@ -1905,6 +1913,24 @@ export class BrowserTab {
                 this.annotation!.openListFloat(this.webview, url);
             },
         });
+        menu.addItem({
+            id: "toggleAnnHighlights",
+            iconHTML: "",
+            label: hlHidden
+                ? (this.deps.i18n.showAnnHighlights || "显示高亮")
+                : (this.deps.i18n.hideAnnHighlights || "隐藏高亮"),
+            click: () => {
+                void this.annotation!.toggleHighlights(this.webview, !hlHidden).then((hidden) => {
+                    showMessage(
+                        hidden
+                            ? (this.deps.i18n.annHighlightsHidden || "已隐藏本页高亮")
+                            : (this.deps.i18n.annHighlightsShown || "已显示本页高亮"),
+                        2000,
+                        "info"
+                    );
+                });
+            },
+        });
         const showInline = !!this.settings.showAnnInline;
         menu.addItem({
             id: "toggleAnnInline",
@@ -1935,6 +1961,7 @@ export class BrowserTab {
                 console.warn("[browser-plugin] Menu constructor returned null");
                 return;
             }
+            trackBrowserMenu(menu);
             menu.addItem({
                 id: "settings",
                 iconHTML: "",
