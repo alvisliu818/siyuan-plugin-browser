@@ -15,7 +15,14 @@ export function closeActiveBrowserMenu(): void {
     const m = activeMenu;
     activeMenu = null;
     if (!m) return;
-    try { m.close(); } catch {}
+    // 运行时 Menu 实例没有 close()（只有 remove/removeImmediately），
+    // 之前调 close() 被 try/catch 静默吞掉，正是右键关不掉菜单的根因。
+    const anyMenu = m as any;
+    try {
+        if (typeof anyMenu.removeImmediately === "function") anyMenu.removeImmediately();
+        else if (typeof anyMenu.remove === "function") anyMenu.remove();
+        else if (typeof (m as any).close === "function") (m as any).close();
+    } catch {}
 }
 
 export function trackBrowserMenu(menu: Menu): void {
