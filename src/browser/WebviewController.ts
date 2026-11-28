@@ -3,7 +3,7 @@ import type { HistoryStore } from "../storage/historyStore";
 import type { BookmarksStore } from "../storage/bookmarksStore";
 import { pickFavicon } from "../utils/favicon";
 import { parseEdgeInstallNavigation } from "../extensions/edgeStore";
-import { showWebViewContextMenu } from "./contextMenu";
+import { closeActiveBrowserMenu, showWebViewContextMenu } from "./contextMenu";
 import { persistExtLs } from "./ext-popup";
 import { remoteSession } from "../utils/electron";
 import { BROWSER_PARTITION } from "../constants";
@@ -341,8 +341,9 @@ export class WebviewController {
                 } catch {}
             } else if (e.channel === "sy-guest-mousedown") {
                 // 页面内点击（preload 桥）：通知宿主关闭扩展弹窗（Chrome 弹窗语义）。
-                // preload 未加载时此通道不存在，兜底走 injectLinkInterceptor 的
-                // __syGuestMousedownSeq 轮询（两条通道幂等，都触发也只关一次）
+                // 同时关闭本插件菜单：guest 的右键不会冒泡到宿主 document，这是
+                // 网页内右键关掉标注菜单/右键菜单最可靠的一条通道（mousedown 先于 contextmenu）。
+                closeActiveBrowserMenu();
                 try { this.callbacks.onGuestMouseDown?.(); } catch {}
             }
         });
@@ -874,6 +875,8 @@ export class WebviewController {
                         // 信号同时出现，不能进 else 链
                         if (r && typeof r.g === "number" && r.g !== this.lastGuestMousedownSeq) {
                             this.lastGuestMousedownSeq = r.g;
+                            // preload 通道缺失时的兜底：网页内 mousedown 同样要关菜单
+                            closeActiveBrowserMenu();
                             try { this.callbacks.onGuestMouseDown?.(); } catch {}
                         }
                         if (r && r.t) {
