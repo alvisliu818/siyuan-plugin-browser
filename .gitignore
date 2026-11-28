@@ -20,6 +20,9 @@ tools/_*
 # 本地诊断与 SiYuan 调试探针（同上，不入库）
 diag/
 
+# 标注任务过程档案：由外层 E:\HOME\Code 私有仓跟踪，公开仓不入库
+/docs/annotation-tasks.md
+
 # Yarn 4 PnP：cache 在 globalFolder（E:/HOME/Code/.yarn-global，不在仓内）；
 # 解析映射与解包产物本地再生成，不入库。
 .pnp.cjs
