@@ -133,6 +133,7 @@ export class BrowserTab {
             this.annotation = new AnnotationController(deps.annotations, deps.i18n, () => this.settings, (url) => deps.openUrlInNewTab(url));
         }
         this.webview = this.element.querySelector("webview") as unknown as IWebviewTag;
+        this.bindWebviewMenuDismiss(this.webview);
         this.toolbar = new Toolbar(deps.i18n, {
             onAction: (action, payload) => this.onToolbarAction(action, payload),
             onUrlSubmit: (url) => this.controller.loadURL(url),
@@ -367,6 +368,23 @@ export class BrowserTab {
     }
 
     private onExtHostLoaded: (() => void) | null = null;
+
+    /**
+     * 网页内右键兜底关闭：guest 文档的 contextmenu 不会冒泡到宿主 document，
+     * 必须在 <webview> 元素本身监听 Electron 的 context-menu 事件。
+     * 与 WebviewController 的菜单逻辑并存：这里先关旧菜单，那里再开新菜单。
+     */
+    private onWebviewMenuDismiss = (): void => { closeActiveBrowserMenu(); };
+
+    private bindWebviewMenuDismiss(wv: IWebviewTag): void {
+        wv.addEventListener("context-menu", this.onWebviewMenuDismiss, true);
+        wv.addEventListener("contextmenu", this.onWebviewMenuDismiss, true);
+    }
+
+    private unbindWebviewMenuDismiss(wv: IWebviewTag): void {
+        wv.removeEventListener("context-menu", this.onWebviewMenuDismiss, true);
+        wv.removeEventListener("contextmenu", this.onWebviewMenuDismiss, true);
+    }
 
     /**
      * 刷新工具栏扩展图标区：列出已启用且有 popup 的扩展。
@@ -1738,8 +1756,10 @@ export class BrowserTab {
             if (this.settings.userAgent) {
                 newWebview.useragent = this.settings.userAgent;
             }
+            this.unbindWebviewMenuDismiss(this.webview);
             this.webview.replaceWith(newWebview);
             this.webview = newWebview;
+            this.bindWebviewMenuDismiss(this.webview);
             // 新 webview 需重新钉视口尺寸（lastViewport 复位后 syncViewport 才会写入）
             this.lastViewport = { w: 0, h: 0, z: 1 };
             this.syncViewport(true);
@@ -2069,6 +2089,7 @@ export class BrowserTab {
             window.removeEventListener("sy-browser-ext-host-loaded", this.onExtHostLoaded);
             this.onExtHostLoaded = null;
         }
+        this.unbindWebviewMenuDismiss(this.webview);
         if (this.viewportRO) {
             try { this.viewportRO.disconnect(); } catch {}
             this.viewportRO = null;
