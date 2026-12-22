@@ -448,23 +448,30 @@
                             });
                         } catch (e) {}
                         if (uad && !hasChromeBrand && typeof uad.getHighEntropyValues === "function") {
-                            let greaseBrand = "Not?A_Brand";
-                            let greaseVer = "24";
-                            try {
-                                const list = uad.brands || [];
-                                for (let i = 0; i < list.length; i++) {
-                                    if (list[i] && !/chrom/i.test(String(list[i].brand))) {
-                                        greaseBrand = String(list[i].brand);
-                                        greaseVer = String(list[i].version);
-                                        break;
-                                    }
-                                }
-                            } catch (e) {}
-                            const brands = [
-                                { brand: "Google Chrome", version: chromeMajor },
-                                { brand: "Chromium", version: chromeMajor },
-                                { brand: greaseBrand, version: greaseVer },
+                            // 与 src/utils/chromeCompat.ts 同一口径：按 Chromium 的版本种子算法
+                            // 生成 GREASE 品牌/版本和品牌顺序（Chrome 152 为 Chromium, Not?A_Brand,
+                            // Google Chrome）。顺序不对同样是可识别的 UA-CH 指纹（issue #14）。
+                            const majorNum = Number(chromeMajor) || 0;
+                            const greaseChars = [" ", "(", ":", "-", ".", "/", ")", ";", "=", "?", "_"];
+                            const greaseBrand = "Not" + greaseChars[majorNum % greaseChars.length] + "A" +
+                                greaseChars[(majorNum + 1) % greaseChars.length] + "Brand";
+                            const greaseVer = ["8", "99", "24"][majorNum % 3];
+                            const brandOrders = [
+                                [0, 1, 2], [0, 2, 1], [1, 0, 2],
+                                [1, 2, 0], [2, 0, 1], [2, 1, 0],
                             ];
+                            const brandOrder = brandOrders[majorNum % 6];
+                            const orderBrands = function (g, c, b) {
+                                const pre = [g, c, b];
+                                const out = new Array(3);
+                                for (let i = 0; i < 3; i++) out[brandOrder[i]] = pre[i];
+                                return out;
+                            };
+                            const brands = orderBrands(
+                                { brand: greaseBrand, version: greaseVer },
+                                { brand: "Chromium", version: chromeMajor },
+                                { brand: "Google Chrome", version: chromeMajor }
+                            );
                             const origHE = uad.getHighEntropyValues.bind(uad);
                             const uaDataShim = {
                                 brands: brands,
@@ -487,11 +494,11 @@
                                         } catch (e) {}
                                         if (!/^\d+\.\d+\.\d+\.\d+$/.test(full)) full = chromeMajor + ".0.0.0";
                                         out.brands = brands;
-                                        out.fullVersionList = [
-                                            { brand: "Google Chrome", version: full },
-                                            { brand: "Chromium", version: full },
+                                        out.fullVersionList = orderBrands(
                                             { brand: greaseBrand, version: greaseVer + ".0.0.0" },
-                                        ];
+                                            { brand: "Chromium", version: full },
+                                            { brand: "Google Chrome", version: full }
+                                        );
                                         out.uaFullVersion = full;
                                         return out;
                                     });
