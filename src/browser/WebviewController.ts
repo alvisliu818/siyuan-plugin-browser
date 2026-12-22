@@ -534,17 +534,33 @@ export class WebviewController {
             return;
         }
         this.programmaticNav = true;
-        if (this.settings.userAgent) {
+        // ★ 普通 http(s) 页面统一走 webview.loadURL() 并自行 catch：<webview> 的 src
+        // setter 内部遇 ERR_ABORTED(-3，旧导航被新导航打断) 会无视调用方 catch 直接
+        // console.error("Unexpected error while loading URL")，且无法从外部屏蔽。
+        // 显式调用 loadURL() 时中断异常走返回的 Promise，可在此静默忽略。
+        if (typeof this.webview.loadURL === "function") {
             try {
-                await this.webview.loadURL(url, { userAgent: this.settings.userAgent });
-            } catch {
+                const pending = this.settings.userAgent
+                    ? this.webview.loadURL(url, { userAgent: this.settings.userAgent })
+                    : this.webview.loadURL(url);
+                await pending;
+                return;
+            } catch (err) {
+                const msg = String((err as any)?.message ?? err ?? "");
+                if (/ERR_ABORTED|\(-3\)/i.test(msg)) return;
                 // webview 尚未 attach（dom-ready 未触发）时 loadURL 会抛异常，回退到 src 赋值。
                 // useragent 属性已在 BrowserTab 构造时设置，src 导航同样带 UA。
-                this.webview.src = url;
+                let attached = false;
+                try { attached = (this.webview.getWebContentsId?.() ?? 0) > 0; } catch {}
+                if (!attached || /must be attached|not attached|dom-ready/i.test(msg)) {
+                    this.webview.src = url;
+                    return;
+                }
+                console.warn("[browser-plugin] loadURL failed:", url, err);
+                return;
             }
-        } else {
-            this.webview.src = url;
         }
+        this.webview.src = url;
     }
 
     goBack(): void {
