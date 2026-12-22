@@ -245,6 +245,12 @@ export class ExtensionHost {
         } catch {
             this.extensions = [];
         }
+        // 用户在设置里调整过扩展数据目录（或目录搬家/同步路径变化）后，extensions.json
+        // 里记录的还是旧绝对路径；按 "原目录名在当前扩展根目录下存在 manifest.json" 自动改写到
+        // 新根目录，避免后续 shim / DNR / 原生 loadExtension 全部报 ENOENT。
+        if (this.repairExtensionPaths()) {
+            await this.persist();
+        }
         this.backfillManifestExtras();
         // 库外目录设置：确保逻辑路径是 junction，并修复旧版迁移改掉的 ext.path（保住扩展 ID / 暴力猴脚本）
         const legacyTarget = this.removeLegacyJunction();
@@ -2050,6 +2056,36 @@ export class ExtensionHost {
         const custom = String(settings.extensionsDir || "").trim();
         const root = custom ? this.expandPath(custom) : defaultExtensionsRoot(this.plugin);
         return root ? path.resolve(root) : "";
+    }
+
+    /**
+     * 修复 extensions.json 里失效的扩展目录绝对路径：旧路径下没有 manifest.json、
+     * 但当前扩展根目录下同名子目录有 manifest.json 时，改写到新路径并重置原生加载状态。
+     * 仅按目录名搬迁，不做跨目录模糊匹配；无变化返回 false。
+     */
+    private repairExtensionPaths(): boolean {
+        const { fs, path } = nodeModules();
+        const root = this.extensionsRoot();
+        if (!root) return false;
+        let changed = false;
+        for (const ext of this.extensions) {
+            const oldPath = String(ext.path || "");
+            if (!oldPath) continue;
+            try {
+                if (fs.existsSync(path.join(oldPath, "manifest.json"))) continue;
+                const base = path.basename(oldPath);
+                if (!base) continue;
+                const cand = path.join(root, base);
+                if (!fs.existsSync(path.join(cand, "manifest.json"))) continue;
+                ext.path = cand.replace(/\\/g, "/");
+                ext.native = false;
+                ext.electronId = undefined;
+                ext.nativeError = undefined;
+                changed = true;
+                console.log("[browser-plugin] extension path repaired:", base, "->", ext.path);
+            } catch {}
+        }
+        return changed;
     }
 
     /**
