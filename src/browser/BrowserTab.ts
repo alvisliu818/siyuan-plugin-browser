@@ -35,78 +35,22 @@ function notifyUserJsFailure(host: string, text: string): void {
     showMessage(text, 5000, "error");
 }
 
-/**
- * 媒体权限钩子（issue #14 后续）：
- * Electron 默认的权限检查对所有来源都返回 true，导致未授权页面的
- * navigator.mediaDevices.enumerateDevices() 直接暴露全部真实设备（7 条，带设备类型
- * 与真实标签），而标准 Chrome 在未授权上下文只返回 3 条占位设备（audioinput /
- * videoinput / audiooutput，标签与 deviceId 全空）。阿里云 FeiLin 会把设备枚举
- * 结果计入客户端指纹（字段 35），7 条真实设备与 Chrome 的 3 条不一致，是 issue #14
- * 干净页面仍 VerifyCaptchaV2=F001 的剩余差异。
- *
- * 因此用 setPermissionCheckHandler 把未授权的 media/camera/microphone/notifications
- * 判为拒绝（对齐 Chrome 默认态），enumerateDevices 原生就会降为 3 条占位设备，
- * 且无需包装 MediaDevices 方法（FeiLin 会校验方法完整性）。站点真正调用
- * getUserMedia 时仍由 request handler 自动批准（Electron 桌面浏览器定位，不弹系统
- * 权限框），并先向页面派发授权事件让 preload 恢复 MediaDeviceInfo 原生 getter。
- *
- * 注意：这两个函数会被 @electron/remote 传到主进程执行，必须自包含、不能引用模块作用域变量。
- */
-let mediaPermissionHookInstalled = false;
-function mediaPermissionCheckHandler(_wc: any, permission: string, _origin?: string, _details?: any): boolean {
-    if (permission === "media" || permission === "camera" || permission === "microphone" || permission === "notifications") {
-        return false;
-    }
-    return true;
-}
-function mediaPermissionRequestHandler(wc: any, permission: string, callback: (granted: boolean) => void): void {
-    let finished = false;
-    function finish(): void {
-        if (finished) return;
-        finished = true;
-        try {
-            callback(true);
-        } catch (e) {}
-    }
+/** 清理 0.3.25–0.3.27 遗留的媒体权限钩子。自定义 permission handler 会让 Chromium
+ *  把媒体权限判为 denied 并只返回 3 条占位设备，触发阿里云 FeiLin 风险校验失败
+ *  （issue #14）；恢复 Electron 默认行为（7 条空标签设备、权限 granted）与 0.3.24
+ *  通过时的指纹一致。热重载升级时旧 session 上仍残留 handler，需显式清除。 */
+function clearLegacyMediaPermissionHooks(session: any): void {
+    if (!session) return;
     try {
-        if (
-            (permission === "media" || permission === "camera" || permission === "microphone") &&
-            wc &&
-            typeof wc.executeJavaScript === "function"
-        ) {
-            let done = false;
-            let timer: any = null;
-            function end(): void {
-                if (done) return;
-                done = true;
-                if (timer != null) {
-                    try { clearTimeout(timer); } catch (e) {}
-                }
-                finish();
-            }
-            timer = setTimeout(end, 300);
-            const p = wc.executeJavaScript(
-                '(function(){try{window.dispatchEvent(new Event("__sy-browser-media-granted"));}catch(e){}return true;})()'
-            );
-            Promise.resolve(p).then(end, end);
-            return;
+        if (typeof session.setPermissionRequestHandler === "function") {
+            session.setPermissionRequestHandler(null);
         }
     } catch (e) {}
-    finish();
-}
-function installMediaPermissionHook(session: any): void {
-    if (mediaPermissionHookInstalled) return;
-    if (!session) return;
-    const canCheck = typeof session.setPermissionCheckHandler === "function";
-    const canRequest = typeof session.setPermissionRequestHandler === "function";
-    if (!canCheck && !canRequest) return;
     try {
-        if (canCheck) session.setPermissionCheckHandler(mediaPermissionCheckHandler);
-        if (canRequest) session.setPermissionRequestHandler(mediaPermissionRequestHandler);
-        mediaPermissionHookInstalled = true;
-    } catch (e) {
-        console.warn("[browser-plugin] install media permission hook failed:", e);
-    }
+        if (typeof session.setPermissionCheckHandler === "function") {
+            session.setPermissionCheckHandler(null);
+        }
+    } catch (e) {}
 }
 
 /** 浏览器页签实例依赖 */
@@ -532,7 +476,7 @@ export class BrowserTab {
                 return;
             }
             this.registerWebRequest(session);
-            installMediaPermissionHook(session);
+            clearLegacyMediaPermissionHooks(session);
         } catch (e) {
             console.warn("[browser-plugin] stripSiteSecurityHeaders failed:", e);
         }
