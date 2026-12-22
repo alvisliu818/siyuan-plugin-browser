@@ -1,6 +1,6 @@
 {
   "name": "siyuan-plugin-browser",
-  "version": "0.3.15",
+  "version": "0.3.24",
   "description": "A full-featured browser inside SiYuan, powered by Electron <webview>.",
   "main": ".src/index.js",
   "scripts": {
@@ -36,3 +36,4 @@
   },
   "packageManager": "yarn@4.18.1"
 }
+

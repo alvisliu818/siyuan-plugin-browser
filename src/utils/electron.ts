@@ -19,6 +19,22 @@ export function remoteSession(partition: string = BROWSER_PARTITION): any | null
     }
 }
 
+/**
+ * 通过 @electron/remote 把 <webview> 映射到主进程侧 webContents。
+ * 用于需要主进程专属能力（如 executeJavaScriptInIsolatedWorld）的场景；失败返回 null。
+ */
+export function remoteWebContents(webview: any): any | null {
+    try {
+        const remote = (window as any).require?.("@electron/remote");
+        const wid = webview?.getWebContentsId?.();
+        if (!remote?.webContents?.fromId || wid == null) return null;
+        const wc = remote.webContents.fromId(wid);
+        return wc && !wc.isDestroyed?.() ? wc : null;
+    } catch {
+        return null;
+    }
+}
+
 /** 取 Electron userData 路径（扩展 storage / IndexedDB 所在分区的父目录） */
 export function electronUserData(): string | null {
     try {

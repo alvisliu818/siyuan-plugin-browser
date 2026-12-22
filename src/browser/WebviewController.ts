@@ -834,6 +834,23 @@ export class WebviewController {
                     }
                     return null;
                 };
+                // 这个兜底注入会覆盖 preload 装的 window.open。若 preload 在（多数情况），
+                // 它的 Function.prototype.toString 补丁会动态比对 window.open，这里不用重复；
+                // 若 preload 缺失，则自行补上 native 函数外观，避免 window.open.toString()
+                // 把注入脚本源码暴露给风控（issue #14）。
+                if (!window.__browserPluginPreloadInjected) {
+                    try {
+                        var origFts = Function.prototype.toString;
+                        var ftsMap = new WeakMap();
+                        var patchedFts = function toString() {
+                            if (ftsMap.has(this)) return ftsMap.get(this);
+                            if (this === window.open) return 'function open() { [native code] }';
+                            return origFts.call(this);
+                        };
+                        ftsMap.set(patchedFts, 'function toString() { [native code] }');
+                        Function.prototype.toString = patchedFts;
+                    } catch (e2) {}
+                }
                 // 不可锁成只读：页面（如 SiYuan 伺服）会在启动时给 window.open 赋值，
                 // 锁定会让赋值抛 TypeError 并中断其初始化（卡在 loading 图标）。
                 // 拦截 form submit 到 _blank

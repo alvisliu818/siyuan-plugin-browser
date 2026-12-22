@@ -2,7 +2,7 @@
   "name": "siyuan-plugin-browser",
   "author": "alvisliu818",
   "url": "https://github.com/alvisliu818/siyuan-plugin-browser",
-  "version": "0.3.15",
+  "version": "0.3.24",
   "minAppVersion": "3.7.0",
   "backends": ["all"],
   "frontends": ["desktop", "desktop-window"],
@@ -22,3 +22,4 @@
   },
   "keywords": ["browser", "webview", "浏览器"]
 }
+

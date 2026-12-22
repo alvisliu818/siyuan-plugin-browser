@@ -3,7 +3,7 @@ import type { IWebviewTag } from "../types";
 import { parseExtensionPackage } from "./crx";
 import { EDGE_ADDONS_HOME, downloadEdgeCrxWithFallback, fetchEdgeAddonMeta, parseEdgeAddonId } from "./edgeStore";
 import { disposeCsRuntime, ensureCsRuntime, initCsRuntime, seedExtensionKernelSettings } from "./cs-runtime";
-import { electronUserData, remoteSession } from "../utils/electron";
+import { electronUserData, remoteSession, remoteWebContents } from "../utils/electron";
 import { BROWSER_PARTITION } from "../constants";
 import { UserscriptInjector } from "./userscriptInjector";
 import { loadRuntimeJson, saveRuntimeJson } from "../storage/runtimeStore";
@@ -20,12 +20,13 @@ import { extractCrx3PublicKey, extensionIdFromPublicKey, injectManifestKey } fro
  *   webview 专用 partition（persist:siyuan-browser），由 Chromium 运行真正的扩展
  *   （内容脚本隔离世界、chrome-extension:// 资源、background 视 Electron 支持程度）。
  *   原生不可用/加载失败的扩展回退到下述垫片模式
- * - 垫片模式：在 webview 每次页面加载完成（dom-ready）后按 match pattern 注入内容脚本与样式
+ * - 垫片模式：在 webview 每次页面加载完成（dom-ready）后按 match pattern 注入内容脚本与样式；
+ *   chrome.* 垫片与内容脚本运行在独立的 isolated world（webContents.executeJavaScriptInIsolatedWorld），
+ *   不写页面主世界 window.chrome（否则页面指纹会看到扩展 API / 扩展 ID，触发风控）
  * - 提供常用 chrome.* API 垫片：storage（localStorage 持久化）/ i18n / runtime.getURL
  *
  * 已知限制（v1）：
  * - 不执行 background / service_worker / popup 页面
- * - 内容脚本运行在页面主世界（isolated world 不可用）
  * - chrome.runtime.sendMessage 无接收方（background 未执行）
  */
 
@@ -2419,15 +2420,44 @@ export class ExtensionHost {
         await this.persist();
     }
 
+    /** 垫片扩展的 isolated world id（同一扩展的 shim 与内容脚本共享一个 world，不同扩展互不干扰） */
+    private legacyWorldIds = new Map<string, number>();
+    private nextLegacyWorldId = 7001;
+    /** 目录缺失的扩展只告警一次，避免每次 dom-ready 刷日志 */
+    private missingExtWarned = new Set<string>();
+
+    private legacyWorldIdFor(extId: string): number {
+        let id = this.legacyWorldIds.get(extId);
+        if (id == null) {
+            id = this.nextLegacyWorldId++;
+            this.legacyWorldIds.set(extId, id);
+        }
+        return id;
+    }
+
     /**
      * 向 webview 注入所有匹配的扩展内容脚本（dom-ready 时由 WebviewController 调用）。
      * 同步触发、内部异步执行，不阻塞页面。
      */
     inject(webview: IWebviewTag, url: string): void {
         if (!this.loaded) return;
+        const { fs } = nodeModules();
         for (const ext of this.extensions) {
             if (!ext.enabled) continue;
             if (ext.native) continue; // 原生扩展由 Chromium 自行注入（含隔离世界），垫片跳过
+            // 扩展目录已不存在（历史记录/外部扩展目录被删）时跳过：否则仍会注入
+            // 只有 chrome.* 垫片、没有脚本的空扩展，白白污染页面 window.chrome
+            let dirOk = false;
+            try {
+                dirOk = !!ext.path && fs.existsSync(ext.path) && fs.statSync(ext.path).isDirectory();
+            } catch {}
+            if (!dirOk) {
+                if (!this.missingExtWarned.has(ext.id)) {
+                    this.missingExtWarned.add(ext.id);
+                    console.warn(`[browser-plugin] skip legacy ext "${ext.name}": directory not found: ${ext.path}`);
+                }
+                continue;
+            }
             const matched = ext.contentScripts.filter((cs) =>
                 (cs.matches || []).some((p) => matchesUrlPattern(p, url))
             );
@@ -2454,14 +2484,33 @@ export class ExtensionHost {
                 }
             }
         }
-        // 2. chrome.* 垫片 + JS（按顺序执行）
+        // 2. chrome.* 垫片 + JS（按顺序在同扩展专属 isolated world 执行）
+        //    不能走 webview.executeJavaScript：那会写页面主世界 window.chrome，
+        //    暴露 chrome.runtime/i18n/storage 与扩展 ID（阿里云验证码等风控会判异常环境）
+        const wc = remoteWebContents(webview);
+        if (!wc?.executeJavaScriptInIsolatedWorld) {
+            console.warn(`[browser-plugin] ext "${ext.name}" skipped: isolated world unavailable`);
+            return;
+        }
+        const worldId = this.legacyWorldIdFor(ext.id);
         const shim = this.buildChromeShim(ext);
-        await webview.executeJavaScript(shim);
+        try {
+            await wc.executeJavaScriptInIsolatedWorld(worldId, [{
+                code: shim,
+                url: `chrome-extension://${ext.id}/__sy_shim.js`,
+            }]);
+        } catch (e) {
+            console.warn(`[browser-plugin] ext shim "${ext.name}" failed:`, e);
+            return;
+        }
         for (const cs of matched) {
             for (const jsFile of cs.js || []) {
                 try {
                     const code = this.readFileCached(ext.path, jsFile);
-                    await webview.executeJavaScript(code);
+                    await wc.executeJavaScriptInIsolatedWorld(worldId, [{
+                        code,
+                        url: `chrome-extension://${ext.id}/${String(jsFile).replace(/^\/+/, "")}`,
+                    }]);
                 } catch (e) {
                     console.warn(`[browser-plugin] ext js ${jsFile} failed:`, e);
                 }
