@@ -824,16 +824,45 @@
                     // 改为只改写 MediaDeviceInfo.prototype 的 label/deviceId/groupId getter，
                     // 让原生 enumerateDevices 返回的设备在未授权外观下为空标签；该 getter 不在
                     // FeiLin 的方法完整性校验范围内（Chrome 对照向量保持全 0）。
+                    // 站点真正获得媒体权限后（主进程 permission handler 在 getUserMedia 批准前
+                    // 派发 __sy-browser-media-granted 事件，并写入 sessionStorage 供同标签重载/
+                    // 同源 iframe 识别），getter 恢复原生实现，避免影响选麦克风/摄像头、记忆 deviceId。
+                    const MEDIA_GRANTED_KEY = "__sy_browser_media_granted_v1";
+                    let mediaGranted = false;
+                    try {
+                        mediaGranted = window.sessionStorage.getItem(MEDIA_GRANTED_KEY) === "1";
+                    } catch (e) {}
+                    try {
+                        window.addEventListener("__sy-browser-media-granted", function () {
+                            mediaGranted = true;
+                            try {
+                                window.sessionStorage.setItem(MEDIA_GRANTED_KEY, "1");
+                            } catch (e) {}
+                        });
+                    } catch (e) {}
                     const infoProto = window.MediaDeviceInfo && MediaDeviceInfo.prototype;
                     if (infoProto) {
                         ["label", "deviceId", "groupId"].forEach(function (prop) {
                             try {
                                 const desc = Object.getOwnPropertyDescriptor(infoProto, prop);
                                 if (desc && typeof desc.get === "function" && desc.configurable !== false) {
+                                    const origGet = desc.get;
                                     Object.defineProperty(infoProto, prop, {
                                         configurable: true,
                                         enumerable: !!desc.enumerable,
                                         get: function () {
+                                            if (!mediaGranted) {
+                                                try {
+                                                    if (window.sessionStorage.getItem(MEDIA_GRANTED_KEY) === "1") {
+                                                        mediaGranted = true;
+                                                    }
+                                                } catch (e) {}
+                                            }
+                                            if (mediaGranted) {
+                                                try {
+                                                    return origGet.call(this);
+                                                } catch (e) {}
+                                            }
                                             return "";
                                         },
                                     });

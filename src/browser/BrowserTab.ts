@@ -35,6 +35,62 @@ function notifyUserJsFailure(host: string, text: string): void {
     showMessage(text, 5000, "error");
 }
 
+/**
+ * 媒体权限请求钩子（issue #14 后续）：
+ * Electron 默认自动批准所有权限请求，页面侧 preload 把 MediaDeviceInfo 的
+ * label/deviceId/groupId 归一化为空串（对齐 Chrome 未授权外观）。站点真正调用
+ * getUserMedia 时，在批准前先向页面派发授权事件，preload 收到后恢复原生设备信息，
+ * 避免会议/录音等页面选设备、记住 deviceId 的功能失效。
+ *
+ * 注意：该函数会被 @electron/remote 传到主进程执行，必须自包含、不能引用模块作用域变量。
+ */
+let mediaPermissionHookInstalled = false;
+function mediaPermissionRequestHandler(wc: any, permission: string, callback: (granted: boolean) => void): void {
+    let finished = false;
+    function finish(): void {
+        if (finished) return;
+        finished = true;
+        try {
+            callback(true);
+        } catch (e) {}
+    }
+    try {
+        if (
+            (permission === "media" || permission === "camera" || permission === "microphone") &&
+            wc &&
+            typeof wc.executeJavaScript === "function"
+        ) {
+            let done = false;
+            let timer: any = null;
+            function end(): void {
+                if (done) return;
+                done = true;
+                if (timer != null) {
+                    try { clearTimeout(timer); } catch (e) {}
+                }
+                finish();
+            }
+            timer = setTimeout(end, 300);
+            const p = wc.executeJavaScript(
+                '(function(){try{window.dispatchEvent(new Event("__sy-browser-media-granted"));}catch(e){}return true;})()'
+            );
+            Promise.resolve(p).then(end, end);
+            return;
+        }
+    } catch (e) {}
+    finish();
+}
+function installMediaPermissionHook(session: any): void {
+    if (mediaPermissionHookInstalled) return;
+    if (!session || typeof session.setPermissionRequestHandler !== "function") return;
+    try {
+        session.setPermissionRequestHandler(mediaPermissionRequestHandler);
+        mediaPermissionHookInstalled = true;
+    } catch (e) {
+        console.warn("[browser-plugin] install media permission hook failed:", e);
+    }
+}
+
 /** 浏览器页签实例依赖 */
 export interface BrowserTabDeps {
     i18n: Record<string, string>;
@@ -458,6 +514,7 @@ export class BrowserTab {
                 return;
             }
             this.registerWebRequest(session);
+            installMediaPermissionHook(session);
         } catch (e) {
             console.warn("[browser-plugin] stripSiteSecurityHeaders failed:", e);
         }
