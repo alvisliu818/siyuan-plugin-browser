@@ -1702,9 +1702,13 @@ export class BrowserTab {
         const w = Math.floor(rect.width);
         const h = Math.floor(rect.height);
         if (w <= 0 || h <= 0) return;
-        // 祖先 CSS zoom / transform 缩放比值：getBoundingClientRect 含缩放，offsetWidth 不含
+        // 祖先 CSS zoom / transform 缩放比值：getBoundingClientRect 含缩放，offsetWidth 不含。
+        // 亚像素布局取整（如 995.333/995）会产生 ~0.03% 的伪比值；若据此给 webview 写
+        // style.zoom，会连带把 guest 的 window.devicePixelRatio 从 1.5 变成 1.4995，
+        // 成为阿里云 FeiLin 可识别的指纹差异（issue #14）。仅显著缩放才做补偿。
         const layoutW = container.offsetWidth || w;
-        const z = layoutW > 0 ? rect.width / layoutW : 1;
+        const zRaw = layoutW > 0 ? rect.width / layoutW : 1;
+        const z = Math.abs(zRaw - 1) < 0.005 ? 1 : zRaw;
         if (!force && this.lastViewport.w === w && this.lastViewport.h === h && Math.abs(this.lastViewport.z - z) < 0.01) return;
         this.lastViewport = { w, h, z };
         // 摘掉 flex 主轴尺寸控制（flex:1 的 basis 0 会忽略 width），让显式像素尺寸生效，
