@@ -1600,8 +1600,13 @@ export class ExtensionHost {
         }
         const SHIM_MARK = "/* sy-bg-shim:" + SHIM_VER + ":" + (shimHash >>> 0).toString(36) + " */";
         for (const ext of this.extensions) {
+            if (!ext.path) continue;
+            const manifestPath = path.join(ext.path, "manifest.json");
+            // 目录被删/同步路径失效的旧记录：reconcileNative 会写入 nativeError，
+            // 这里直接跳过，避免把“目录不存在”当作瞬时文件锁再做一轮重试刷日志。
+            if (!fs.existsSync(manifestPath)) continue;
             try {
-                const manifest = JSON.parse(fs.readFileSync(path.join(ext.path, "manifest.json"), "utf8"));
+                const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
                 const swPath = manifest.background?.service_worker;
                 if (!swPath) continue;
                 const abs = path.join(ext.path, swPath);

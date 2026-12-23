@@ -653,86 +653,36 @@ export async function triggerExtensionMenuClick(
 
 // ===== isolated world 直调（绕过 Electron 缺失的 SW↔CS 消息路由） =====
 
+export type PageWorldEvaluator = (
+    pageWebview: IWebviewTag,
+    electronId: string,
+    expr: string,
+) => Promise<{ ok: boolean; value?: any; error?: string; contextId?: number }>;
+
+let pageWorldEvaluator: PageWorldEvaluator | null = null;
+
+/** 由 cs-runtime 注入安全的页面世界直调实现（复用 CsPageSession 自有会话与 contextId）。
+ *  ★ 不要再对页面 target 建 CDP WebSocket / flat session 并调用 Runtime.enable：
+ *  阿里云 FeiLin 验证码检测到页面 Runtime 域被启用后，拖动通过也会返回 F001（issue #14）。 */
+export function setPageWorldEvaluator(fn: PageWorldEvaluator | null): void {
+    pageWorldEvaluator = fn;
+}
+
 /**
  * 在扩展 content script 的 isolated world 上下文里执行表达式。
  *
- * 这是 SW↔CS 消息路由缺失时的替代通道：Runtime.enable 会把页面里所有
- * execution context（含各扩展的 isolated world）广播出来，按 origin 匹配
- * chrome-extension://<electronId> 拿到 contextId，再带 contextId evaluate ——
- * 直接运行在 content script 的世界里，与它的变量/函数零距离。
+ * 走 cs-runtime 的进程内安全通道（Page.createIsolatedWorld 拿到的 contextId +
+ * 已 attach 的页面 debugger 直接 Runtime.evaluate），全程不启用页面 Runtime 域。
  */
 export async function evalInExtensionWorld(
     pageWebview: IWebviewTag,
     electronId: string,
     expr: string,
 ): Promise<{ ok: boolean; value?: any; error?: string; contextId?: number }> {
-    const pageUrl = (() => {
-        try { return pageWebview.getURL(); } catch { return ""; }
-    })();
-    // webview 元素不是 CDP target；从 /json/list 按 URL 找对应页面 target
-    let page: any = null;
-    try {
-        const targets = await fetchTargets();
-        const norm = (u: string) => String(u || "").split("#")[0];
-        page = targets.find((t) => t.type === "webview" && norm(t.url) === norm(pageUrl))
-            || targets.find((t) => t.type === "webview" && pageUrl && norm(t.url) === norm(pageUrl.split("?")[0]));
-    } catch (e: any) {
-        return { ok: false, error: e.message };
+    if (!pageWorldEvaluator) {
+        return { ok: false, error: "页面扩展世界直调不可用（cs-runtime 未初始化）" };
     }
-    if (!page) return { ok: false, error: "未找到页面 CDP target" };
-
-    return new Promise((resolve) => {
-        void (async () => {
-            let ws: INodeWsSession | null = null;
-            let extContextId: number | null = null;
-            const finish = (v: any) => {
-                clearTimeout(timer);
-                try {
-                    ws?.close();
-                } catch (e) {}
-                resolve(v);
-            };
-            const timer = setTimeout(() => finish({ ok: false, error: "CDP 会话超时" }), 15000);
-            try {
-                ws = await nodeWsSession(page.webSocketDebuggerUrl, 8000);
-                ws.onMessage((m) => {
-                    if (m.method === "Runtime.executionContextCreated") {
-                        const c = m.params?.context || {};
-                        const origin = String(c.origin || "");
-                        // isolated 标记在 auxData.type，c.type 在部分 Chromium 版本上为空（实测踩过）
-                        const isIsolated = c.type === "isolated" || (c.auxData && c.auxData.type === "isolated");
-                        // cs-runtime 自建世界（chrome.* 真实绑定）优先 —— Electron 原生世界的 CS 已因
-                        // 空壳 chrome 抛错，自建世界才是可用运行时
-                        if (String(c.name || "").indexOf(CS_WORLD_PREFIX) === 0) {
-                            const eid = c.name.slice(CS_WORLD_PREFIX.length);
-                            if (eid === electronId) extContextId = c.id;
-                            return;
-                        }
-                        if (isIsolated && origin.includes(electronId)) {
-                            extContextId = c.id;
-                        }
-                    }
-                });
-                await ws.send("Runtime.enable");
-                // 上下文事件可能未及时到达，重试等待
-                for (let i = 0; i < 10 && extContextId === null; i++) {
-                    await new Promise((r2) => setTimeout(r2, 200));
-                }
-                if (extContextId === null) {
-                    finish({ ok: false, error: "该页面没有此扩展的运行时世界（页面未加载完成或 cs-runtime 未就绪）" });
-                    return;
-                }
-                const r = await ws.send("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: true, contextId: extContextId });
-                if (r?.exceptionDetails) {
-                    finish({ ok: false, error: String(r.exceptionDetails?.exception?.description || r.exceptionDetails?.text || "isolated world 执行异常").slice(0, 300), contextId: extContextId });
-                } else {
-                    finish({ ok: true, value: r?.result?.value, contextId: extContextId });
-                }
-            } catch (e: any) {
-                finish({ ok: false, error: String(e?.message || e) });
-            }
-        })();
-    });
+    return await pageWorldEvaluator(pageWebview, electronId, expr);
 }
 
 /**

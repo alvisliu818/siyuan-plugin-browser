@@ -32,7 +32,7 @@
 import type { IWebviewTag } from "../types";
 import { fetchSyncPost } from "siyuan";
 import { CLIP_DEFAULT_TEMPLATE, renderClipTemplate, getDefaultClipMarkdown, formatClipExcerpt } from "../browser/excerpt";
-import { CS_WORLD_PREFIX, cdpEvalOnce, cdpHttpLikelyDead, evalInSwFlat, evalInSwFlatCached, findSwFlatSession, findSwTarget, invalidateSwTargetCache, FlatCommandSender, SW_FLAT_UNAVAILABLE } from "./sw-bridge";
+import { CS_WORLD_PREFIX, cdpEvalOnce, cdpHttpLikelyDead, evalInSwFlat, evalInSwFlatCached, findSwFlatSession, findSwTarget, invalidateSwTargetCache, FlatCommandSender, SW_FLAT_UNAVAILABLE, setPageWorldEvaluator } from "./sw-bridge";
 import { remoteSession } from "../utils/electron";
 import { BROWSER_PARTITION } from "../constants";
 
@@ -119,6 +119,12 @@ let manager: CsRuntimeManager | null = null;
 
 export function initCsRuntime(host: ICsRuntimeHost): void {
     manager = new CsRuntimeManager(host);
+    // 页面 isolated world 直调统一走 CsPageSession 自有会话/contextId（不建立页面
+    // flat session、不调用 Runtime.enable，避免 FeiLin 滑块再次 F001）。
+    setPageWorldEvaluator((webview, electronId, expr) => {
+        if (!manager) return Promise.resolve({ ok: false, error: "cs-runtime 未初始化" });
+        return manager.evalExtensionWorldAny(webview, electronId, expr);
+    });
 }
 
 /** 模块级 SW eval（BrowserTab 等无 manager 引用的调用方用）：任一通道 → 主窗口兜底 */
@@ -654,38 +660,37 @@ class CsRuntimeManager {
         const ip = "http://127.0.0.1:" + port;
         let token = "";
         try { token = String((window as any).siyuan?.config?.api?.token || ""); } catch {}
+        // 未安装 / 已停用 / 目录失效时不会出现可用的 SiYuan 扩展，直接跳过，
+        // 避免启动后空转 10 轮（约 30s）并刷“扩展未就绪 / 重试全部失败”日志。
+        const clip = this.host.listNativeExts().find((e) => e.name === "SiYuan");
+        if (!clip) return;
         for (let attempt = 0; attempt < 10; attempt++) {
             try {
-                const clip = this.host.listNativeExts().find((e) => e.name === "SiYuan");
-                if (clip) {
-                    // loadExtension 不自动拉起 MV3 SW —— 写入前先无副作用唤醒
-                    //（startWorkerForScope；SW 已运行时为 no-op）
-                    await this.host.wakeSw?.(clip.electronId);
-                    const expr = `(async () => {
-                        const cur = await chrome.storage.local.get(["ip", "token", "clipTemplate"]);
-                        const patch = {};
-                        const wantIp = ${JSON.stringify(ip)};
-                        const wantToken = ${JSON.stringify(token)};
-                        if (cur.ip !== wantIp) patch.ip = wantIp;
-                        if (wantToken && cur.token !== wantToken) patch.token = wantToken;
-                        if (Object.keys(patch).length) await chrome.storage.local.set(patch);
-                        // clipTemplate 一并带回：宿主预缓存后，剪藏时模板零 SW 查询
-                        return JSON.stringify({ changed: Object.keys(patch).length > 0, clipTemplate: cur.clipTemplate || null });
-                    })()`;
-                    const r = await this.evalInSwAny(clip.electronId, expr);
-                    if (!r.err) {
-                        try {
-                            const parsed = JSON.parse(String(r.value || "{}"));
-                            // 无论有无自定义模板都记录（null = 用户未自定义 → 剪藏时直用默认模板）
-                            clipTemplateCache.set(clip.electronId, parsed.clipTemplate ? String(parsed.clipTemplate) : CLIP_DEFAULT_TEMPLATE);
-                        } catch {}
-                        console.log("[browser-plugin] seed kernel settings ok (attempt", attempt + 1 + "):", String(r.value || ""));
-                        return;
-                    }
-                    console.warn("[browser-plugin] seed attempt", attempt + 1, "err:", String(r.err).slice(0, 160));
-                } else {
-                    console.warn("[browser-plugin] seed attempt", attempt + 1, ": SiYuan 扩展未就绪");
+                // loadExtension 不自动拉起 MV3 SW —— 写入前先无副作用唤醒
+                //（startWorkerForScope；SW 已运行时为 no-op）
+                await this.host.wakeSw?.(clip.electronId);
+                const expr = `(async () => {
+                    const cur = await chrome.storage.local.get(["ip", "token", "clipTemplate"]);
+                    const patch = {};
+                    const wantIp = ${JSON.stringify(ip)};
+                    const wantToken = ${JSON.stringify(token)};
+                    if (cur.ip !== wantIp) patch.ip = wantIp;
+                    if (wantToken && cur.token !== wantToken) patch.token = wantToken;
+                    if (Object.keys(patch).length) await chrome.storage.local.set(patch);
+                    // clipTemplate 一并带回：宿主预缓存后，剪藏时模板零 SW 查询
+                    return JSON.stringify({ changed: Object.keys(patch).length > 0, clipTemplate: cur.clipTemplate || null });
+                })()`;
+                const r = await this.evalInSwAny(clip.electronId, expr);
+                if (!r.err) {
+                    try {
+                        const parsed = JSON.parse(String(r.value || "{}"));
+                        // 无论有无自定义模板都记录（null = 用户未自定义 → 剪藏时直用默认模板）
+                        clipTemplateCache.set(clip.electronId, parsed.clipTemplate ? String(parsed.clipTemplate) : CLIP_DEFAULT_TEMPLATE);
+                    } catch {}
+                    console.log("[browser-plugin] seed kernel settings ok (attempt", attempt + 1 + "):", String(r.value || ""));
+                    return;
                 }
+                console.warn("[browser-plugin] seed attempt", attempt + 1, "err:", String(r.err).slice(0, 160));
             } catch (e: any) {
                 console.warn("[browser-plugin] seed attempt", attempt + 1, "exception:", String(e?.message || e).slice(0, 160));
             }
@@ -860,7 +865,12 @@ class CsPageSession {
             this.onDead();
         });
         await this.send("Page.enable");
-        await this.send("Runtime.enable");
+        // ★ 不要调用 Runtime.enable：CDP 启用 Runtime 域后，页面 console.log 的对象参数会被
+        // 序列化并触发 getter/Proxy trap，阿里云 FeiLin 验证码会在拖动后返回 F001（issue #14）。
+        // 实测 Runtime.evaluate / Runtime.addBinding / Runtime.bindingCalled 和
+        // Page.createIsolatedWorld 均不依赖 Runtime.enable；只失去 executionContextCreated
+        // 事件（原生扩展世界已在 manifest 层清空 content_scripts，不再需要事后消音）。
+        // Runtime.enable 仅用于 SW 的独立 flat session（见 evalInSwFlat），不影响页面。
         const tree: any = await this.send("Page.getFrameTree");
         // 注意返回结构是 {frameTree: {frame}}，不是 {frame}（取错层级 → frameId 恒 null → sync 静默跳过）
         this.frameId = tree?.frameTree?.frame?.id || tree?.frame?.id || null;
@@ -2284,87 +2294,32 @@ class CsPageSession {
     }
 
     /**
-     * flat 版 isolated world 直调（无 --remote-debugging-port 也可用）：
-     * Target.getTargets 按 URL 找页面 target → attachToTarget{flatten} →
-     * 该 flat session 里 Runtime.enable（会重放 executionContextCreated，
-     * 事件经 debugger "message" 事件带 sessionId 到达）→ 按
-     * __syCsRt_<electronId> 前缀（cs-runtime 自建世界）或 isolated+origin
-     * 匹配 contextId → Runtime.evaluate。用完 detachFromTarget 清理。
+     * 在扩展自建 world 直调：直接复用会话里已记录的 contentWorlds contextId，
+     * 通过已 attach 的页面 debugger 发 Runtime.evaluate。
+     * ★ 严禁再走页面 flat session + Runtime.enable：页面 Runtime 域被启用会让
+     * 阿里云 FeiLin 滑块验证码拖动后返回 F001（issue #14）。
      */
     async evalInExtensionWorldFlat(electronId: string, expr: string): Promise<{ ok: boolean; value?: any; error?: string; contextId?: number }> {
-        const pageUrl = this.pageUrl;
-        const norm = (u: string) => String(u || "").split("#")[0];
-        let sid: string | null = null;
-        let handler: ((_e: any, method: string, params: any, evtSid?: string) => void) | null = null;
         try {
-            // 优先用会话自身的 target（Target.getTargetInfo 无参 = 当前 attach 的
-            // target）—— 多个同 URL webview 并存时按 URL 匹配会选错（陈旧目标），
-            // 实测 flat 注入 usInjected=false 假象的根源之一。
-            let page: { targetId: string; url?: string; type?: string } | null = null;
-            try {
-                const own: any = await this.send("Target.getTargetInfo");
-                const ti = own?.targetInfo;
-                if (ti && ti.targetId && (ti.type === "webview" || ti.type === "page" || ti.type === "iframe")) {
-                    page = { targetId: ti.targetId, url: ti.url, type: ti.type };
+            let ctxId = this.contentWorlds.get(electronId);
+            if (!ctxId) {
+                // 世界可能尚未建好（例如首次油猴脚本注入）：用安全 API 补建一次
+                const ext = this.host.listNativeExts().find((e) => e.electronId === electronId);
+                if (ext) {
+                    try { await this.ensureExtWorld(ext); } catch {}
                 }
-            } catch {}
-            if (!page) {
-                const r = await this.send("Target.getTargets");
-                const infos: any[] = (r && r.targetInfos) || [];
-                const pages = infos.filter((t) => t.type === "webview" || t.type === "page" || t.type === "iframe");
-                page = pages.find((t) => norm(t.url) === norm(pageUrl))
-                    || pages.find((t) => pageUrl && norm(t.url) === norm(pageUrl.split("?")[0]))
-                    || null;
+                ctxId = this.contentWorlds.get(electronId);
             }
-            if (!page) return { ok: false, error: "未找到页面 CDP target" };
-            const a: any = await this.send("Target.attachToTarget", { targetId: page.targetId, flatten: true });
-            sid = a && a.sessionId;
-            if (!sid) return { ok: false, error: "attachToTarget 未返回 sessionId" };
-
-            let extContextId: number | null = null;
-            handler = (_e: any, method: string, params: any, evtSid?: string) => {
-                if (evtSid !== sid || method !== "Runtime.executionContextCreated") return;
-                const c = params?.context || {};
-                const isIsolated = c.type === "isolated" || (c.auxData && c.auxData.type === "isolated");
-                if (String(c.name || "").indexOf(CS_WORLD_PREFIX) === 0) {
-                    // 自建世界优先 —— Electron 原生世界的 CS 已因空壳 chrome 抛错
-                    if (c.name.slice(CS_WORLD_PREFIX.length) === electronId) extContextId = c.id;
-                    return;
-                }
-                if (isIsolated && String(c.origin || "").includes(electronId)) extContextId = c.id;
-            };
-            this.wc.debugger.on("message", handler);
-            await this.send("Runtime.enable", {}, 8000, sid);
-            // 上下文事件可能未及时到达，轮询等待
-            for (let i = 0; i < 20 && extContextId === null; i++) {
-                await new Promise((r2) => setTimeout(r2, 200));
-            }
-            if (extContextId === null) {
+            if (!ctxId) {
                 return { ok: false, error: "该页面没有此扩展的运行时世界（页面未加载完成或 cs-runtime 未就绪）" };
             }
-            const er: any = await this.send(
-                "Runtime.evaluate",
-                { expression: expr, returnByValue: true, awaitPromise: true, contextId: extContextId },
-                15000,
-                sid
-            );
-            if (er && er.exceptionDetails) {
-                return {
-                    ok: false,
-                    error: String(er.exceptionDetails?.exception?.description || er.exceptionDetails?.text || "isolated world 执行异常").slice(0, 300),
-                    contextId: extContextId,
-                };
+            const r = await this.evaluateInWorld(ctxId, expr, 15000);
+            if (!r.ok) {
+                return { ok: false, error: r.error, contextId: ctxId };
             }
-            return { ok: true, value: er && er.result ? er.result.value : null, contextId: extContextId };
+            return { ok: true, value: r.value, contextId: ctxId };
         } catch (e: any) {
             return { ok: false, error: String(e?.message || e) };
-        } finally {
-            if (handler) {
-                try { this.wc.debugger.off("message", handler); } catch {}
-            }
-            if (sid) {
-                try { this.send("Target.detachFromTarget", { sessionId: sid }, 3000, sid); } catch {}
-            }
         }
     }
 
